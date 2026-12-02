@@ -70,6 +70,15 @@ FM_TABLES = [
         role="alias",
         source_table="sales__customers",
     ),
+    table(
+        "sales__orderlines",
+        [
+            ("sales__orderlines_quantity", "quantity"),
+            ("sales__orderlines_unitprice", "unitprice"),
+            ("sales__orderlines_taxrate", "taxrate"),
+        ],
+    ),
+    table("sales__invoices", [("sales__invoices_cost", "cost")]),
 ]
 
 

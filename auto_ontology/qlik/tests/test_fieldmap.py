@@ -118,6 +118,10 @@ def test_all_fields_and_sha256(tmp_path, fm):
         "deliverycityid__2",
         "sales__customers_customername",
         "sales__customers__via_postalcityid_customername",
+        "sales__orderlines_quantity",
+        "sales__orderlines_unitprice",
+        "sales__orderlines_taxrate",
+        "sales__invoices_cost",
     }
     path = write_fm(tmp_path, tables=FM_TABLES)
     assert (
