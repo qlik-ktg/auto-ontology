@@ -32,6 +32,9 @@ from auto_ontology.dal.datasources import (
     store_column_uniqueness,
 )
 from auto_ontology.dal.pii import pii_tagged_column_ids
+from auto_ontology.qlik.attributes import propose_qlik_attributes
+from auto_ontology.qlik.guards import candidate_sink, load_field_map
+from auto_ontology.qlik.settings import qlik_settings
 from auto_ontology.semantic.constants import SQL_ATTR_SOURCE_TABLE
 from auto_ontology.semantic.date_format import infer_date_format, is_date_type
 from auto_ontology.dal.terms import (
@@ -1197,6 +1200,19 @@ def _extract_sql_attributes_for_table(
 
     Returns the names of the SqlAttributes created.
     """
+    qlik = qlik_settings()
+    if qlik is not None:
+        # Qlik mode: the proposals are Qlik expressions, recorded as candidates
+        # for the bridge to check. Nothing is written to the catalog here.
+        return propose_qlik_attributes(
+            table,
+            columns,
+            schema_name,
+            term,
+            database_name=database_name,
+            fmap=load_field_map(qlik),
+            sink=candidate_sink(qlik.candidates),
+        )
     term_id = term.get("id")
     proposals = extract_sql_attributes(
         table,

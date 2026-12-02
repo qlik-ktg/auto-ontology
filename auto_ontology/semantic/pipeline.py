@@ -20,6 +20,8 @@ from auto_ontology.infra.feature_flags import (
     is_semantic_fk_db_query_prevented,
     is_table_sql_attribute_extraction_enabled,
 )
+from auto_ontology.qlik.guards import QlikAttributeFailures, write_json
+from auto_ontology.qlik.settings import qlik_settings
 from auto_ontology.semantic.cancellation import is_cancelled
 from auto_ontology.semantic.domain import DomainSummary, load_domain_summary
 from auto_ontology.semantic.embed import SemanticEmbedder
@@ -193,6 +195,7 @@ def compile_semantic_layer(
         fetch_all_tables_without_term(database_name),
         key=lambda table: _table_commit_key(database_name, table),
     )
+    qlik = qlik_settings()
     commit_queue = _OrderedCommitQueue()
     # Read once per run, not once per table: the flag lives in Postgres and
     # tables are processed in parallel, so a per-table read would be hundreds
@@ -309,6 +312,8 @@ def compile_semantic_layer(
                 for table, terms in sorted(sql_attr_failures.items())
             ),
         )
+        if qlik is not None:
+            write_json(qlik, "attribute_failures.json", sql_attr_failures)
 
     cancelled = is_cancelled()
     if failed_tables:
@@ -332,4 +337,11 @@ def compile_semantic_layer(
     if failed_tables:
         # This pass must not be recorded as a success with tables missing.
         raise TableCompilationError(sorted(failed_tables), count, len(tables))
+    if qlik is not None and sql_attr_failures:
+        # Qlik mode: a term that lost its attribute call fails the build. A
+        # table failure above takes precedence, as the caller handles it.
+        raise QlikAttributeFailures(
+            f"{len(sql_attr_failures)} table(s) lost an attribute call; "
+            f"see attribute_failures.json beside {qlik.candidates.name}"
+        )
     return count

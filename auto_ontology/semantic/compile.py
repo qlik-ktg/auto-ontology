@@ -11,6 +11,13 @@ import os
 import time
 
 from auto_ontology.dal.terms import fetch_fallback_term_names_for_database
+from auto_ontology.infra.feature_flags import (
+    TABLE_SQL_ATTRIBUTES_ENABLED_ENV,
+    is_table_sql_attribute_extraction_enabled,
+)
+from auto_ontology.qlik import guards
+from auto_ontology.qlik.bridge_fks import resolve_bridge_fks
+from auto_ontology.qlik.settings import QlikConfigError, qlik_settings
 from auto_ontology.semantic.attribute_descriptions import describe_column_attributes
 from auto_ontology.semantic.bridge_tables import build_bridge_tables_sql_attributes
 from auto_ontology.semantic.cancellation import is_cancelled
@@ -79,6 +86,20 @@ def _run_semantic_compilation(
     domain_summary: DomainSummary | None = None,
 ) -> int:
     """Body of :func:`run_semantic_compilation`, run under the concurrency bound."""
+    qlik = qlik_settings()
+    fmap = None
+    if qlik is not None:
+        # Both checks run before any LLM call, including the domain summary.
+        if not is_table_sql_attribute_extraction_enabled():
+            raise QlikConfigError(TABLE_SQL_ATTRIBUTES_ENABLED_ENV)
+        ingested = guards.count_ingested_queries(database_name)
+        if ingested > 0:
+            raise guards.QueryHistoryPresent(
+                f"{ingested} SQL statement(s) were ingested for {database_name!r}; "
+                "Qlik mode takes no query history"
+            )
+        if qlik.fk_source == "bridge":
+            fmap = guards.load_field_map(qlik)
     summary = domain_summary or load_domain_summary(database_name)
 
     started = time.monotonic()
@@ -142,7 +163,13 @@ def _run_semantic_compilation(
         logger.info("=" * 60)
         logger.info("Resolving semantic FK edges…")
         logger.info("=" * 60)
-        fk_count = resolve_semantic_fks(database_name)
+        fk_report: dict | None = None
+        if fmap is not None:
+            # Qlik mode: the FK edges come from the bridge's field map.
+            fk_report = resolve_bridge_fks(database_name, fmap)
+            fk_count = fk_report["written"]
+        else:
+            fk_count = resolve_semantic_fks(database_name)
         logger.info("Semantic FK edges created: %d", fk_count)
 
         later_stage = "unmatched FK attachment"
@@ -154,23 +181,28 @@ def _run_semantic_compilation(
         )
         logger.info("Unmatched FK columns attached: %d", unmatched_count)
 
-        later_stage = "SqlAttribute suggestion"
-        from auto_ontology.semantic.sql_attribute_suggester import (
-            suggest_sql_attributes,
-        )
+        attr_count = 0
+        bridge_table_count = 0
+        # Qlik mode skips both stages. Ingestion stored no query, so the
+        # suggester has no input, and the bridge tables are disabled.
+        if qlik is None:
+            later_stage = "SqlAttribute suggestion"
+            from auto_ontology.semantic.sql_attribute_suggester import (
+                suggest_sql_attributes,
+            )
 
-        logger.info("=" * 60)
-        logger.info("Suggesting SqlAttributes from query history…")
-        logger.info("=" * 60)
-        attr_count = suggest_sql_attributes(database_name)
-        logger.info("New SqlAttribute nodes written: %d", attr_count)
+            logger.info("=" * 60)
+            logger.info("Suggesting SqlAttributes from query history…")
+            logger.info("=" * 60)
+            attr_count = suggest_sql_attributes(database_name)
+            logger.info("New SqlAttribute nodes written: %d", attr_count)
 
-        later_stage = "bridge-table SqlAttribute construction"
-        logger.info("=" * 60)
-        logger.info("Building bridge tables sql attributes")
-        logger.info("=" * 60)
-        bridge_table_count = build_bridge_tables_sql_attributes(database_name)
-        logger.info("Bridge tables built: %d", bridge_table_count)
+            later_stage = "bridge-table SqlAttribute construction"
+            logger.info("=" * 60)
+            logger.info("Building bridge tables sql attributes")
+            logger.info("=" * 60)
+            bridge_table_count = build_bridge_tables_sql_attributes(database_name)
+            logger.info("Bridge tables built: %d", bridge_table_count)
 
         later_stage = "ColumnAttribute description"
         logger.info("=" * 60)
@@ -178,6 +210,22 @@ def _run_semantic_compilation(
         logger.info("=" * 60)
         described_count = describe_column_attributes(database_name)
         logger.info("ColumnAttributes described: %d", described_count)
+
+        if qlik is not None:
+            guards.write_json(
+                qlik,
+                "stages.json",
+                {
+                    "fk_source": qlik.fk_source,
+                    "fk_report": (
+                        fk_report if fk_report is not None else {"written": fk_count}
+                    ),
+                    "query_history": 0,
+                    "suggest_sql_attributes": "no_input",
+                    "build_bridge_tables_sql_attributes": "disabled",
+                    "qlik_candidates": guards.count_candidates(qlik),
+                },
+            )
     except Exception as later_error:
         if table_failure is not None:
             logger.exception(

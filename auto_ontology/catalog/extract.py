@@ -17,6 +17,7 @@ import pandas as pd
 
 from auto_ontology.catalog import table_filter
 from auto_ontology.catalog.normalize import normalize_columns, normalize_tables
+from auto_ontology.qlik.settings import qlik_settings
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from auto_ontology.connectors.base import SQLDatabase
@@ -89,7 +90,12 @@ def create_dataframe(connector: "SQLDatabase"):
     tables = connector.get_tables()
     columns = connector.get_columns()
     views = connector.get_views()
-    queries = connector.get_queries()
+    if qlik_settings() is None:
+        queries = connector.get_queries()
+    else:
+        # Qlik mode takes no query history: a stored statement would feed the
+        # gold-query path, and a Qlik build must not learn from any SQL.
+        queries = pd.DataFrame(columns=["end_time", "query_text"])
     pks = connector.get_pks()
     fks = connector.get_fks()
     tables, columns, views = table_filter.apply(
