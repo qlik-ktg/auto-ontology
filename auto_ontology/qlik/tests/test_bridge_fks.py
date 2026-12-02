@@ -215,7 +215,7 @@ def test_join_default_with_two_original_columns_is_ambiguous(
     assert len(report["ambiguous_default"]) == 1
 
 
-def test_single_column_group_gets_its_default_without_ambiguity(
+def test_group_with_one_alias_only_column_gets_it_as_default_not_ambiguous(
     fm, catalog, monkeypatch
 ):
     groups = JoinGroups([join_group_row("postalcityid")])
@@ -292,3 +292,20 @@ def test_field_with_only_composite_pk_members_is_unoriented(tmp_path, monkeypatc
     monkeypatch.setattr(bridge_fks, "_catalog_rows", lambda db: rows)
     report = resolve_bridge_fks("wwi", fm, merge=boom)
     assert report["unoriented"] == ["itemid"] and report["written"] == 0
+
+
+def test_duplicated_original_row_does_not_make_the_group_ambiguous(
+    fm, catalog, monkeypatch
+):
+    # "deliverycityid" is the only original-role column, and the DAL returns it twice.
+    rows = [
+        join_group_row("deliverycityid"),
+        join_group_row("deliverycityid"),
+        join_group_row("postalcityid"),
+    ]
+    groups = JoinGroups(rows)
+    monkeypatch.setattr(bridge_fks, "fetch_semantic_fk_join_groups", groups.fetch)
+    monkeypatch.setattr(bridge_fks, "set_semantic_fk_join_default", groups.set_default)
+    report = resolve_bridge_fks("wwi", fm, merge=lambda c, a: True)
+    assert [d[2] for d in groups.defaults] == ["col:customers.deliverycityid"]
+    assert report["join_defaults"] == 1 and report["ambiguous_default"] == []

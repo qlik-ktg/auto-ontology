@@ -150,10 +150,13 @@ def _set_join_defaults(
     database_name: str, fmap: FieldMap
 ) -> tuple[int, list[dict[str, str]]]:
     """Write one join default per source-table and target-attribute group."""
-    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    # One entry per distinct source column: the DAL can return a column twice,
+    # for example when a target attribute sits on several columns.
+    grouped: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
     for row in fetch_semantic_fk_join_groups(database_name):
         key = (row["source_table_id"], row["target_attribute_id"])
-        groups.setdefault(key, []).append(row)
+        grouped.setdefault(key, {}).setdefault(row["source_column_id"], row)
+    groups = {key: list(columns.values()) for key, columns in grouped.items()}
 
     key_fields = set(fmap.key_fields())
     ambiguous: list[dict[str, str]] = []
@@ -163,6 +166,10 @@ def _set_join_defaults(
             key=lambda r: (r["source_column_name"].lower(), r["source_column_id"]),
         )
         if len(group) == 1:
+            # One distinct column leaves no choice, so it is the default and is
+            # never reported as ambiguous. Upstream
+            # `select_semantic_fk_join_defaults` treats only groups with more
+            # than one row as ambiguous.
             chosen = group[0]
         else:
             original = [r for r in group if _in_original_table(fmap, key_fields, r)]
