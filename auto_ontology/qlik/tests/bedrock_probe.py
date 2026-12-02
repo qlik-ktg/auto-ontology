@@ -39,7 +39,9 @@ import argparse
 import json
 import os
 import sys
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 
 PROBE_MODEL = "bedrock/us.anthropic.claude-sonnet-5-5"
 PROBE_TIMEOUT_S = "600"
@@ -78,6 +80,60 @@ def _read_records(path: Path) -> list[dict]:
         for line in path.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
+
+
+def drive(plan: Iterator[tuple[str, Callable[[], Any]]], usage_path: Path) -> int:
+    """Run the calls of *plan* one by one, and return the exit status.
+
+    *plan* is a generator. It yields `(label, call)` and receives the call's
+    result back through `send`, so a later call can use an earlier result. After
+    every call, including one that raised, `drive` reads the usage log and runs
+    `probe_status` first: a `max_tokens` record (status 2) wins over the
+    exception (status 1). It stops at the first non-zero status. It returns 0
+    only when the plan ran `EXPECTED_CALLS` calls and all measurements exist.
+    """
+    made = 0
+    try:
+        step = next(plan)
+    except StopIteration:
+        print("the plan has no call", file=sys.stderr)
+        return 1
+    while True:
+        label, call = step
+        value, raised = None, None
+        try:
+            value = call()
+        except Exception as exc:  # the type only: a message can carry a credential
+            raised = type(exc).__name__
+        made += 1
+        records = _read_records(usage_path)
+        status, message = probe_status(records, made)
+        if len(records) >= made:
+            record = records[made - 1]
+            print(
+                f"call {made} ({label}): output_tokens={record.get('output_tokens')} "
+                f"seconds={record.get('seconds')} "
+                f"stop_reason={record.get('stop_reason')}"
+            )
+        if status == 2:
+            print(f"stopped: {message}", file=sys.stderr)
+            return 2
+        if raised:
+            print(f"call {made} ({label}) raised {raised}", file=sys.stderr)
+            return 1
+        if status:
+            print(f"stopped: {message}", file=sys.stderr)
+            return status
+        try:
+            step = plan.send(value)
+        except StopIteration:
+            break
+    status, message = probe_status(_read_records(usage_path), EXPECTED_CALLS)
+    if made != EXPECTED_CALLS and not status:
+        status, message = 1, f"expected {EXPECTED_CALLS} call(s), made {made}"
+    if status:
+        print(f"stopped: {message}", file=sys.stderr)
+    return status
 
 
 def _quote(identifier: str) -> str:
@@ -152,104 +208,79 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     sink = CandidateSink(args.scratch / "probe_candidates.jsonl")
-    calls_made = 0
 
-    def check(label: str) -> int | None:
-        """After one call: print its record, and return an exit status to stop."""
-        nonlocal calls_made
-        calls_made += 1
-        records = _read_records(usage_path)
-        status, message = probe_status(records, calls_made)
-        if len(records) >= calls_made:
-            record = records[calls_made - 1]
-            print(
-                f"call {calls_made} ({label}): "
-                f"output_tokens={record.get('output_tokens')} "
-                f"seconds={record.get('seconds')} "
-                f"stop_reason={record.get('stop_reason')}"
+    def plan() -> Iterator[tuple[str, Callable[[], Any]]]:
+        for schema, table_name in chosen:
+            frame = columns[
+                (columns.table_schema == schema) & (columns.table_name == table_name)
+            ]
+            cols = [
+                {
+                    "name": row.column_name,
+                    "data_type": row.data_type,
+                    "sample_values": _samples(db, schema, table_name, row.column_name),
+                }
+                for row in frame.itertuples()
+            ]
+            table = {"name": table_name, "description": ""}
+            specs = [
+                ColumnAttributeSpec(
+                    source_column=c["name"], name=c["name"], datatype=c["data_type"]
+                )
+                for c in cols
+            ]
+            label = f"{schema}.{table_name}"
+
+            terms = yield (
+                f"{label} terms",
+                lambda table=table, specs=specs: extract_term(table, {}, specs),
             )
-        if status:
-            print(f"stopped: {message}", file=sys.stderr)
-            return status
-        return None
-
-    for schema, table_name in chosen:
-        frame = columns[
-            (columns.table_schema == schema) & (columns.table_name == table_name)
-        ]
-        cols = [
-            {
-                "name": row.column_name,
-                "data_type": row.data_type,
-                "sample_values": _samples(db, schema, table_name, row.column_name),
+            first = terms.terms[0] if terms and terms.terms else None
+            term = {
+                "id": f"probe:{schema}.{table_name}",
+                "name": first.name if first else table_name,
+                "description": (first.description if first else "") or "",
             }
-            for row in frame.itertuples()
-        ]
-        table = {"name": table_name, "description": ""}
-        specs = [
-            ColumnAttributeSpec(
-                source_column=c["name"], name=c["name"], datatype=c["data_type"]
+            batch = [
+                {
+                    "term_name": term["name"],
+                    "term_description": term["description"],
+                    "table_name": table_name,
+                    "table_description": "",
+                    "column_name": c["name"],
+                    "column_id": f"{schema}.{table_name}.{c['name']}",
+                    "attribute_id": f"{schema}.{table_name}.{c['name']}",
+                    "data_type": c["data_type"],
+                    "sample_values": c["sample_values"],
+                }
+                for c in cols[: attribute_descriptions._BATCH_SIZE]
+            ]
+            yield (
+                f"{label} descriptions",
+                lambda batch=batch: describe_columns(
+                    attribute_descriptions._SYSTEM,
+                    attribute_descriptions._prompt(batch, {}, {}),
+                    [row["column_name"] for row in batch],
+                ),
             )
-            for c in cols
-        ]
-        label = f"{schema}.{table_name}"
-
-        try:
-            terms = extract_term(table, {}, specs)
-        except Exception as exc:  # the type only: a message can carry a credential
-            print(f"term call raised {type(exc).__name__}", file=sys.stderr)
-            return 1
-        if (stop := check(f"{label} terms")) is not None:
-            return stop
-        first = terms.terms[0] if terms.terms else None
-        term = {
-            "id": f"probe:{schema}.{table_name}",
-            "name": first.name if first else table_name,
-            "description": (first.description if first else "") or "",
-        }
-
-        batch = [
-            {
-                "term_name": term["name"],
-                "term_description": term["description"],
-                "table_name": table_name,
-                "table_description": "",
-                "column_name": c["name"],
-                "column_id": f"{schema}.{table_name}.{c['name']}",
-                "attribute_id": f"{schema}.{table_name}.{c['name']}",
-                "data_type": c["data_type"],
-                "sample_values": c["sample_values"],
-            }
-            for c in cols[: attribute_descriptions._BATCH_SIZE]
-        ]
-        try:
-            describe_columns(
-                attribute_descriptions._SYSTEM,
-                attribute_descriptions._prompt(batch, {}, {}),
-                [row["column_name"] for row in batch],
+            yield (
+                f"{label} proposals",
+                lambda table=table, cols=cols, schema=schema, term=term: (
+                    propose_qlik_attributes(
+                        table,
+                        cols,
+                        schema,
+                        term,
+                        database_name="wideworldimporters",
+                        fmap=fmap,
+                        sink=sink,
+                    )
+                ),
             )
-        except Exception as exc:
-            print(f"description call raised {type(exc).__name__}", file=sys.stderr)
-            return 1
-        if (stop := check(f"{label} descriptions")) is not None:
-            return stop
 
-        try:
-            propose_qlik_attributes(
-                table,
-                cols,
-                schema,
-                term,
-                database_name="wideworldimporters",
-                fmap=fmap,
-                sink=sink,
-            )
-        except Exception as exc:
-            print(f"proposal call raised {type(exc).__name__}", file=sys.stderr)
-            return 1
-        if (stop := check(f"{label} proposals")) is not None:
-            return stop
-
+    status = drive(plan(), usage_path)
+    if status:
+        return status
     print(json.dumps(summarize_usage(usage_path), sort_keys=True))
     return 0
 
