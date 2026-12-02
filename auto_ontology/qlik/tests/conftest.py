@@ -76,3 +76,66 @@ FM_TABLES = [
 @pytest.fixture
 def fm(tmp_path: Path) -> FieldMap:
     return FieldMap.load(write_fm(tmp_path, tables=FM_TABLES), "schema_prefixed")
+
+
+# --- catalog fakes for bridge_fks (no Postgres) ---------------------------------
+
+CATALOG_COLUMNS = {
+    ("application", "cities"): ["cityid", "cityname"],
+    ("sales", "customers"): [
+        "customerid",
+        "customername",
+        "deliverycityid",
+        "postalcityid",
+    ],
+}
+CATALOG_PK = {
+    ("application", "cities"): ["cityid"],
+    ("sales", "customers"): ["customerid"],
+}
+
+
+def catalog_rows(pk: dict | None = None) -> list[dict]:
+    """Rows shaped like `_export_catalog`: `pk` holds a list of column names."""
+    pk = CATALOG_PK if pk is None else pk
+    rows = []
+    for (schema, tbl), columns in CATALOG_COLUMNS.items():
+        for position, column in enumerate(columns, start=1):
+            rows.append(
+                {
+                    "db_name": "wwi",
+                    "schema_name": schema,
+                    "table_id": f"tbl:{tbl}",
+                    "table_name": tbl,
+                    "pk": pk.get((schema, tbl)),
+                    "column_id": f"col:{tbl}.{column}",
+                    "column_name": column,
+                    "ordinal_position": position,
+                }
+            )
+    return rows
+
+
+class JoinGroups:
+    """Fake `fetch_semantic_fk_join_groups` that records the defaults it is given."""
+
+    def __init__(self, rows: list[dict]) -> None:
+        self.rows = rows
+        self.defaults: list[tuple[str, str, str]] = []
+
+    def fetch(self, database_name: str) -> list[dict]:
+        return list(self.rows)
+
+    def set_default(self, source_table_id, target_attribute_id, column_id) -> None:
+        self.defaults.append((source_table_id, target_attribute_id, column_id))
+
+
+def join_group_row(column: str, schema: str = "sales", table: str = "customers"):
+    return {
+        "source_table_id": f"tbl:{table}",
+        "source_table_name": table,
+        "source_schema_name": schema,
+        "source_column_id": f"col:{table}.{column}",
+        "source_column_name": column,
+        "target_attribute_id": "attr:cities.cityid",
+    }
