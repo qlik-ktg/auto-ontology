@@ -11,6 +11,7 @@ without printing it.
 
 import io
 import json
+import os
 import time
 from uuid import uuid4
 
@@ -153,9 +154,17 @@ def test_bedrock_region_comes_from_the_environment(monkeypatch):
     assert _client().region_name == "us-east-1"
 
 
-def test_bedrock_client_sets_the_read_timeout():
+def test_the_default_invoke_timeout_is_the_upstream_value():
+    # The build sets LLM_INVOKE_TIMEOUT_S in its environment, never as a default.
+    assert llm_invoke.LLM_INVOKE_TIMEOUT_S == int(
+        os.environ.get("LLM_INVOKE_TIMEOUT_S", "120")
+    )
+
+
+def test_bedrock_client_sets_the_read_timeout(monkeypatch):
+    monkeypatch.setattr(llm_invoke, "LLM_INVOKE_TIMEOUT_S", 777)
     config = _client().client.meta.config
-    assert config.read_timeout == llm_invoke.LLM_INVOKE_TIMEOUT_S
+    assert config.read_timeout == 777
 
 
 def test_get_llm_client_needs_no_api_key_for_bedrock(monkeypatch):

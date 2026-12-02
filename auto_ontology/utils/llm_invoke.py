@@ -45,9 +45,10 @@ class StrictLLMOutputModel(BaseModel):
 
 
 RETRY_MAX_ATTEMPTS = 3
-# Probe value. The Qlik build sets the measured value (plan 3, Task 6 step 5):
+# The default stays at the upstream value. The Qlik build sets this variable in
+# its environment (plan 3, Task 10): 600 as the probe value, later the measured
 # max(120, 3 x the longest measured call), rounded up to a multiple of 30.
-LLM_INVOKE_TIMEOUT_S = int(os.environ.get("LLM_INVOKE_TIMEOUT_S", "600"))
+LLM_INVOKE_TIMEOUT_S = int(os.environ.get("LLM_INVOKE_TIMEOUT_S", "120"))
 
 # Bedrock models are named ``bedrock/<model id>``.
 BEDROCK_PREFIX = "bedrock/"
