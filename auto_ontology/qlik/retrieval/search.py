@@ -408,9 +408,11 @@ def qlik_search(
         original = next(
             (s for s, _ in views_by_stem if names.role(s) == "original"), None
         )
-        original_in_result = original is not None and (
-            original.lower() not in accepted or earlier_of.get(original) is not None
-        )
+        # Ruling R-6: the original counts as in the result when this call renders
+        # it or the token holds it. A new table's original stem is always one of
+        # the two (a full block when it is not known), so only a table without
+        # an original stem renders its alias stems in full.
+        original_in_result = original is not None
         for stem, views in views_by_stem:
             if stem.lower() in accepted:
                 if earlier_of[stem] is not None:

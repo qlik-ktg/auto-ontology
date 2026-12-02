@@ -637,15 +637,40 @@ def test_named_alias_stem_renders_in_full(names, fakes):
     assert result.shown_in_full == ["sales__customers", "sales__customers_billto"]
 
 
-def test_alias_renders_in_full_without_its_original(names, fakes):
-    # The original stem is known and matched nothing, so it is not in the result.
+def test_alias_renders_in_full_without_its_original(tmp_path, monkeypatch):
+    # The field map has no original stem for sales.customers, so the original
+    # is neither rendered nor known.
+    names = make_names(tmp_path, [t for t in TABLES if t["stem"] != "sales__customers"])
+    fakes = Fakes(monkeypatch)
     fakes.term_hit(CUS)
-    result = search.qlik_search(DB, "customers", ["sales__customers"], names)
+    result = search.qlik_search(DB, "customers", [], names)
     got = blocks(result.text)
     assert "sales__customers" not in got
     assert "[BillToCustomerID]" in got["sales__customers_billto"]
     assert "ALIAS" not in result.text
-    assert result.known_tables == ["sales__customers", "sales__customers_billto"]
+    assert result.known_tables == ["sales__customers_billto"]
+
+
+def test_known_original_keeps_aliases_compact_on_a_revisit(names, fakes):
+    fakes.term_hit(CUS)
+    first = search.qlik_search(DB, "customers", [], names)
+    assert first.known_tables == ["sales__customers"]
+    # Call 2 finds the table by the Term hit alone: no column matched, so the
+    # known original gets no block, but its alias stays one ALIAS line.
+    second = search.qlik_search(DB, "customers", first.known_tables, names)
+    got = blocks(second.text)
+    assert "sales__customers_billto" not in got
+    assert "sales__customers" not in got
+    lines = [
+        line
+        for line in second.text.split("\n")
+        if line.startswith("ALIAS sales__customers_billto of sales__customers")
+    ]
+    assert lines == [
+        "ALIAS sales__customers_billto of sales__customers: keys [BillToCustomerID]"
+    ]
+    assert second.shown_in_full == []
+    assert second.known_tables == ["sales__customers"]
 
 
 def test_qlik_attributes_come_before_tables(names, fakes):
