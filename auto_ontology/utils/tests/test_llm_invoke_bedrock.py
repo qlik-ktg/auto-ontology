@@ -15,6 +15,7 @@ import os
 import time
 from uuid import uuid4
 
+import boto3
 import botocore.credentials
 import pytest
 from botocore.awsrequest import AWSResponse
@@ -58,9 +59,20 @@ class Colour(StrictLLMOutputModel):
     name: str
 
 
-@pytest.fixture(autouse=True)
-def _clean_aws_env(monkeypatch: pytest.MonkeyPatch, tmp_path_factory) -> None:
-    """Start every test with no ambient AWS credential or usage-log variable.
+_REAL_RESOLVER_FACTORY = botocore.credentials.create_credential_resolver
+_SESSION_AT_IMPORT = boto3.DEFAULT_SESSION
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _nothing_leaks_out_of_this_module():
+    """After the last test, the real resolver and the cached session are back."""
+    yield
+    assert botocore.credentials.create_credential_resolver is _REAL_RESOLVER_FACTORY
+    assert boto3.DEFAULT_SESSION is _SESSION_AT_IMPORT
+
+
+def _isolate_aws(monkeypatch: pytest.MonkeyPatch, directory) -> None:
+    """Cut every way a test could pick up an ambient AWS credential.
 
     Client construction runs before the ``before-send`` stub. So this also cuts
     every other way botocore finds credentials: the shared credentials and
@@ -69,10 +81,14 @@ def _clean_aws_env(monkeypatch: pytest.MonkeyPatch, tmp_path_factory) -> None:
     metadata. ``/etc/boto.cfg`` and ``~/.boto`` cannot be hidden with a
     variable, so the botocore credential resolver is also replaced by an empty
     one: only the bearer token from the environment can authenticate a test.
+
+    ``boto3.DEFAULT_SESSION`` caches a session, and so its credential resolver.
+    It is reset for the test, and ``monkeypatch`` puts the previous value back,
+    so the empty resolver cannot leak into a later test.
     """
     for name in AWS_ENV_NAMES:
         monkeypatch.delenv(name, raising=False)
-    empty = tmp_path_factory.mktemp("aws")
+    empty = directory
     for name, file_name in (
         ("AWS_SHARED_CREDENTIALS_FILE", "credentials"),
         ("AWS_CONFIG_FILE", "config"),
@@ -86,7 +102,14 @@ def _clean_aws_env(monkeypatch: pytest.MonkeyPatch, tmp_path_factory) -> None:
         "create_credential_resolver",
         lambda *args, **kwargs: botocore.credentials.CredentialResolver([]),
     )
+    monkeypatch.setattr(boto3, "DEFAULT_SESSION", None)
     monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+
+
+@pytest.fixture(autouse=True)
+def _clean_aws_env(monkeypatch: pytest.MonkeyPatch, tmp_path_factory) -> None:
+    """Start every test with no ambient AWS credential or usage-log variable."""
+    _isolate_aws(monkeypatch, tmp_path_factory.mktemp("aws"))
 
 
 def _client():
@@ -308,6 +331,21 @@ def test_ambient_legacy_credentials_are_not_used(monkeypatch, tmp_path):
     )
     monkeypatch.setenv("BOTO_CONFIG", str(legacy))
     assert _client().client._request_signer._credentials is None
+
+
+def test_isolation_leaves_no_session_or_resolver_behind(monkeypatch, tmp_path):
+    """Undoing the isolation restores the cached session and the real resolver."""
+    previous_session = object()
+    monkeypatch.setattr(boto3, "DEFAULT_SESSION", previous_session)
+    inner = pytest.MonkeyPatch()
+    try:
+        _isolate_aws(inner, tmp_path)
+        assert boto3.DEFAULT_SESSION is None
+        boto3.client("bedrock-runtime", region_name="us-east-1")  # fills the cache
+        assert boto3.DEFAULT_SESSION is not None
+    finally:
+        inner.undo()
+    assert boto3.DEFAULT_SESSION is previous_session
 
 
 def test_aws_api_key_reaches_the_bearer_token_used_by_botocore(monkeypatch):
