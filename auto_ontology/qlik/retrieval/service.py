@@ -17,9 +17,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -151,6 +152,70 @@ def check_start(
 
 
 # ---------------------------------------------------------------------------
+# The free-text lint (ruling R-14)
+# ---------------------------------------------------------------------------
+
+
+def free_texts(tables: Iterable[dict], records: Iterable[dict]) -> list[str]:
+    """The free text the service can render: catalog descriptions and sample
+    values, and the descriptions of the accepted Qlik attributes."""
+    texts: list[str] = []
+    for table in tables:
+        if table.get("description"):
+            texts.append(str(table["description"]))
+        for column in table.get("columns") or []:
+            if column.get("description"):
+                texts.append(str(column["description"]))
+            samples = column.get("sample_values")
+            if isinstance(samples, (list, tuple)):
+                texts += [str(v) for v in samples if v is not None]
+            elif samples:
+                texts.append(str(samples))
+    for record in records:
+        if record.get("description"):
+            texts.append(str(record["description"]))
+    return texts
+
+
+def count_source_names(names: QlikNames, texts: Iterable[str]) -> int:
+    """Whole-word, case-insensitive occurrences of source names in *texts*.
+
+    A source table or column name that is also a Qlik field name is not
+    counted.
+    """
+    leaky = sorted(names.leaky_source_names(), key=len, reverse=True)
+    if not leaky:
+        return 0
+    body = "|".join(re.escape(name) for name in leaky)
+    pattern = re.compile(rf"(?<!\w)(?:{body})(?!\w)", re.IGNORECASE)
+    return sum(len(pattern.findall(text)) for text in texts)
+
+
+def default_load_tables(database_name: str):
+    """The catalog loader of `state.py`, for the lint's catalog read."""
+    from auto_ontology.qlik.retrieval.state import catalog_loader
+
+    return catalog_loader(database_name)
+
+
+def free_text_source_names(
+    database_name: str,
+    names: QlikNames,
+    *,
+    load_tables: Callable[[list[tuple[str, str]]], dict[str, dict]] | None = None,
+) -> int:
+    """The start-time lint: source names in the free text the service can render.
+
+    It reads the catalog tables of every source table of the field map. It
+    reports a count only. It does not change the text and does not refuse.
+    """
+    loader = load_tables or default_load_tables(database_name)
+    pairs = names.source_pairs()
+    tables = list(loader(pairs).values()) if pairs else []
+    return count_source_names(names, free_texts(tables, names.attributes()))
+
+
+# ---------------------------------------------------------------------------
 # The app
 # ---------------------------------------------------------------------------
 
@@ -190,6 +255,7 @@ def create_app(
     call_log: Path,
     vector_digest: str,
     search: Callable = qlik_search,
+    free_text_source_names: int = 0,
 ) -> FastAPI:
     app = FastAPI(title="Qlik ontology retrieval", docs_url=None, redoc_url=None)
     call_log = Path(call_log)
@@ -217,6 +283,7 @@ def create_app(
             "field_map_sha256": names.field_map_sha256,
             "vectors": names.vectors,
             "vector_digest": vector_digest,
+            "free_text_source_names": int(free_text_source_names),
         }
 
     @app.post("/v1/search")
@@ -263,8 +330,9 @@ def create_app(
             return _error("app_not_served")
         try:
             result = await to_thread.run_sync(run_search, question, known)
-        except Exception:
-            logger.exception("search failed")
+        except Exception as exc:
+            # The type name only: a message or a traceback can hold the question.
+            logger.error("search failed: %s", type(exc).__name__)
             finish("search_failed")
             return _error("search_failed")
         finish("ok")

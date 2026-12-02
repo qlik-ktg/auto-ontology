@@ -56,6 +56,8 @@ class QlikNames:
         stem_tables: dict[str, list[tuple[str, str]]],
         term_sources: dict[str, list[str]],
         stem_roles: dict[str, str] | None = None,
+        source_names: set[str] | None = None,
+        qlik_fields: set[str] | None = None,
     ) -> None:
         self._fm = field_map
         self.ontology_sha256 = ontology_sha256
@@ -66,6 +68,8 @@ class QlikNames:
         self._term_sources = term_sources
         self._term_re = _term_regex(term_sources)
         self._stem_roles = stem_roles or {}
+        self._source_names = set(source_names or ())
+        self._qlik_fields = set(qlik_fields or ())
 
     @classmethod
     def load(
@@ -74,8 +78,20 @@ class QlikNames:
         field_map_path: Path,
         qlik_attributes_path: Path,
         naming: str,
+        *,
+        database_name: str | None = None,
     ) -> QlikNames:
+        """Load the three files.
+
+        When *database_name* is given, the ontology's `database_name` must equal
+        it: a build of another database raises `FrozenInputMismatch`.
+        """
         raw, ontology = _read_json(ontology_path, "ontology")
+        if database_name is not None and ontology.get("database_name") != database_name:
+            raise FrozenInputMismatch(
+                f"database_name: ontology.json {ontology.get('database_name')!r}, "
+                f"expected {database_name!r}"
+            )
         expected = ontology.get("field_map_sha256")
         vectors = ontology.get("vectors")
         if not isinstance(expected, str) or not isinstance(vectors, dict):
@@ -98,6 +114,7 @@ class QlikNames:
                 attributes.setdefault(record["id"], record)
 
         stem_tables, term_sources, stem_roles = _reverse_maps(field_map_path, naming)
+        source_names, qlik_fields = _name_sets(field_map_path, naming)
         return cls(
             field_map,
             hashlib.sha256(raw).hexdigest(),
@@ -106,6 +123,8 @@ class QlikNames:
             stem_tables,
             term_sources,
             stem_roles,
+            source_names,
+            qlik_fields,
         )
 
     def stems_for_table(self, schema: str | None, table: str) -> list[str]:
@@ -169,10 +188,46 @@ class QlikNames:
             return []
         out: list[str] = []
         for match in self._term_re.finditer(text):
-            for term in self._term_sources[match.group(0).lower()]:
+            for term in self._sources_of(match.group(0)):
                 if term not in out:
                     out.append(term)
         return out
+
+    def _sources_of(self, matched: str) -> list[str]:
+        """The source names of the Qlik name that the regex matched as *matched*.
+
+        `re.IGNORECASE` matches some characters that `.lower()` does not map
+        back (U+0130, U+0131, U+017F), so a miss on the lowercase key falls back
+        to the regex's own case rule.
+        """
+        found = self._term_sources.get(matched.lower())
+        if found is not None:
+            return found
+        for name, sources in self._term_sources.items():
+            if re.fullmatch(re.escape(name), matched, re.IGNORECASE):
+                return sources
+        return []
+
+    def source_pairs(self) -> list[tuple[str, str]]:
+        """Every source `(schema, table)` pair of the field map, in file order."""
+        pairs: list[tuple[str, str]] = []
+        for found in self._stem_tables.values():
+            for pair in found:
+                if pair not in pairs:
+                    pairs.append(pair)
+        return pairs
+
+    def leaky_source_names(self) -> set[str]:
+        """Source table and column names that are not also a Qlik field name.
+
+        The names are lowercase. The start-time lint (ruling R-14) counts them
+        in the free text that the service can render.
+        """
+        return {name for name in self._source_names if name not in self._qlik_fields}
+
+    def attributes(self) -> list[dict]:
+        """Every accepted Qlik attribute, as copies."""
+        return [dict(record) for record in self._attributes.values()]
 
     def attribute(self, attribute_id: str) -> dict | None:
         """The accepted Qlik attribute with that ID, or None."""
@@ -205,6 +260,27 @@ def _reverse_maps(
             for column in item["source"]:
                 _add(term_sources, item["field"], column.lower())
     return stem_tables, term_sources, stem_roles
+
+
+def _name_sets(field_map_path: Path, naming: str) -> tuple[set[str], set[str]]:
+    """The lowercase source table and column names, and the lowercase Qlik fields."""
+    doc = json.loads(Path(field_map_path).read_bytes())
+    source_names: set[str] = set()
+    qlik_fields: set[str] = set()
+    for entry in doc["tables"]:
+        for item in entry["fields"]:
+            if item.get("field"):
+                qlik_fields.add(str(item["field"]).lower())
+        if entry["source_table"] is None:
+            continue
+        _, name = _split(entry["source_table"], naming)
+        if name:
+            source_names.add(name.lower())
+        for item in entry["fields"]:
+            for column in item["source"]:
+                if column:
+                    source_names.add(str(column).lower())
+    return source_names, qlik_fields
 
 
 def _term_regex(term_sources: dict[str, list[str]]) -> re.Pattern[str] | None:

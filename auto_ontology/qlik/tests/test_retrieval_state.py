@@ -201,3 +201,54 @@ def test_live_default_loader_reads_the_wwi_catalog():
         assert table["columns"]
     assert catalog_loader("another_db")([("sales", "orders")]) == {}
     assert load([]) == {}
+
+
+# ---- plain naming: an empty schema matches any schema ----------------------
+
+
+def test_wanted_and_find_match_any_schema_for_an_empty_schema():
+    from auto_ontology.qlik.retrieval.state import _find, _wanted
+
+    wanted = {("", "orders")}
+    assert _wanted(wanted, "sales", "Orders")
+    assert _wanted(wanted, "archive", "ORDERS")
+    assert not _wanted(wanted, "sales", "customers")
+    assert not _wanted({("sales", "orders")}, "archive", "orders")
+    catalog = {t["id"]: t for t in CATALOG.values()}
+    assert _find(catalog, ("", "Orders"))["name"] == "orders"
+    assert _find(catalog, ("archive", "orders"))["id"] == ARCHIVE_ORDERS_ID
+    assert _find(catalog, ("", "nope")) is None
+
+
+def test_catalog_loader_with_an_empty_schema_reads_every_schema(monkeypatch):
+    from auto_ontology.dal import datasources as ds
+    from auto_ontology.dal import session
+    from auto_ontology.qlik.retrieval.state import catalog_loader
+
+    rows = [
+        {"id": ORDERS_ID, "name": "orders", "schema_name": "sales"},
+        {"id": ARCHIVE_ORDERS_ID, "name": "Orders", "schema_name": "archive"},
+        {"id": CUSTOMERS_ID, "name": "customers", "schema_name": "sales"},
+    ]
+    statements: list = []
+
+    class FakeStore:
+        def query_read(self, statement):
+            statements.append(statement)
+            return rows
+
+    asked: list = []
+
+    def fetch(ids):
+        asked.append(list(ids))
+        by_id = {t["id"]: t for t in CATALOG.values()}
+        return [by_id[i] for i in ids]
+
+    monkeypatch.setattr(session, "store", lambda: FakeStore())
+    monkeypatch.setattr(ds, "fetch_tables_by_ids", fetch)
+    got = catalog_loader("wwi")([("", "ORDERS")])
+    assert asked == [[ORDERS_ID, ARCHIVE_ORDERS_ID]]
+    assert set(got) == {ORDERS_ID, ARCHIVE_ORDERS_ID}
+    sql = str(statements[0].compile(compile_kwargs={"literal_binds": True}))
+    assert "'orders'" in sql
+    assert "'sales'" not in sql and "'archive'" not in sql

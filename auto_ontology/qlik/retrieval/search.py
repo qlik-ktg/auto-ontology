@@ -22,11 +22,14 @@ Every catalog row is translated through `QlikNames` before `render.py` writes
 it. A source table becomes one block for each of its stems, with that stem's
 own fields. An item with no Qlik form is dropped and counted in `dropped`.
 
-Designer decision 12 changes three things (recorded deviations):
+Designer decision 12 and ruling R-6 change four things (recorded deviations):
 
-- an alias stem gets one compact `ALIAS` line when the original stem of its
-  table is in the result and the question does not name the alias. The line
+- an alias stem renders as one compact `ALIAS` line when the original stem of
+  its table is rendered in this call or is in the token. It renders in full
+  only when the question names it or its table has no original stem. The line
   is not a full block, so its stem does not enter `shown_in_full` or the token;
+- a table with alias stems therefore never becomes seen (`seen_tables` needs
+  every stem in the token), so its association pairs repeat each call;
 - the `QLIK ATTRIBUTE` blocks come before the table blocks;
 - the `Known tables:` line counts against `max_observation_chars()`.
 """
@@ -388,8 +391,8 @@ def qlik_search(
         if stem.lower() not in accepted
     ]
 
-    # The table blocks. An alias stem of a table whose original stem is in the
-    # result gets one compact line, unless the question names it (decision 12).
+    # The table blocks. An alias stem gets one compact `ALIAS` line unless the
+    # question names it or its table has no original stem (decision 12, R-6).
     key_fields = names.key_fields()
     table_blocks: list[str] = []
     full_blocks: list[tuple[str, str]] = []
@@ -410,8 +413,10 @@ def qlik_search(
         )
         # Ruling R-6: the original counts as in the result when this call renders
         # it or the token holds it. A new table's original stem is always one of
-        # the two (a full block when it is not known), so only a table without
-        # an original stem renders its alias stems in full.
+        # the two (a full block when it is not known). So an alias stem renders
+        # in full only when the question names it or its table has no original
+        # stem. A table with alias stems never becomes seen, so its association
+        # pairs repeat each call (recorded deviation).
         original_in_result = original is not None
         for stem, views in views_by_stem:
             if stem.lower() in accepted:

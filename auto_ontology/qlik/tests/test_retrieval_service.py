@@ -288,6 +288,7 @@ def test_healthz_reports_the_digest(tmp_path, names, call_log):
         "field_map_sha256": names.field_map_sha256,
         "vectors": VECTORS,
         "vector_digest": "dd",
+        "free_text_source_names": 0,
     }
 
 
@@ -390,6 +391,7 @@ def serve_env(tmp_path, names, monkeypatch):
     """`names` has written the three input files. Fake the vector reads."""
     monkeypatch.setattr(service, "default_counts", lambda _db: dict(VECTORS))
     monkeypatch.setattr(service, "default_rows", lambda _db: [row("Term", "t1")])
+    monkeypatch.setattr(service, "default_load_tables", lambda _db: lambda _p: {})
     ran: list[dict] = []
     import uvicorn
 
@@ -430,3 +432,143 @@ def test_serve_accepts_the_recorded_digest(tmp_path, serve_env):
     digest = service.vector_digest(DB, rows=lambda _db: [row("Term", "t1")])
     assert qlik_main.main(serve_argv(tmp_path, "--vector-digest", digest)) == 0
     assert len(serve_env) == 1
+
+
+# ---- the free-text lint (ruling R-14) -------------------------------------
+
+LINT_TABLES = [
+    table(
+        "sales__orders",
+        [("OrderID", "orderid"), ("sales__orders_total", "total")],
+    ),
+]
+
+
+def lint_names(tmp_path: Path, description: str) -> QlikNames:
+    fm_path = write_fm(tmp_path, tables=LINT_TABLES)
+    onto = tmp_path / "ontology.json"
+    onto.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "database_name": DB,
+                "field_map_sha256": hashlib.sha256(fm_path.read_bytes()).hexdigest(),
+                "vectors": VECTORS,
+            }
+        )
+    )
+    acc = tmp_path / "accepted.json"
+    acc.write_text(
+        json.dumps(
+            {
+                "accepted": [{"id": "attr:1", "name": "n", "description": description}],
+                "rejected": [],
+            }
+        )
+    )
+    return QlikNames.load(onto, fm_path, acc, "schema_prefixed")
+
+
+def catalog_of(column_description: str, samples=None):
+    tables = {
+        "t1": {
+            "id": "t1",
+            "name": "orders",
+            "schema_name": "sales",
+            "description": "One row per sale.",
+            "columns": [
+                {
+                    "name": "total",
+                    "description": column_description,
+                    "sample_values": samples or [],
+                },
+                {"name": "orderid", "description": "The OrderID of the sale."},
+            ],
+        }
+    }
+    seen: list = []
+
+    def load(pairs):
+        seen.append(list(pairs))
+        return tables
+
+    return load, seen
+
+
+def test_lint_counts_one_description_that_names_a_source_column(tmp_path):
+    names = lint_names(tmp_path, "A plain description.")
+    load, seen = catalog_of("The Total of the sale, before tax.")
+    assert service.free_text_source_names(DB, names, load_tables=load) == 1
+    assert seen == [[("sales", "orders")]]
+
+
+def test_lint_skips_names_that_are_also_qlik_fields(tmp_path):
+    # `orderid` is the source of the Qlik field `OrderID`: not counted.
+    names = lint_names(tmp_path, "Counts each OrderID once.")
+    load, _ = catalog_of("No source name here.")
+    assert service.free_text_source_names(DB, names, load_tables=load) == 0
+
+
+def test_lint_counts_samples_and_attribute_descriptions_as_whole_words(tmp_path):
+    names = lint_names(tmp_path, "Sum of TOTAL over orders; totals do not count.")
+    load, _ = catalog_of("Nothing.", samples=["total", "subtotal"])
+    # attribute: TOTAL, orders (the source table); sample: total.
+    assert service.free_text_source_names(DB, names, load_tables=load) == 3
+
+
+def test_healthz_reports_the_free_text_count(tmp_path, names, call_log):
+    app = service.create_app(
+        database_name=DB,
+        names=names,
+        app_map=AppMap.load(write_app_map(tmp_path)),
+        call_log=call_log,
+        vector_digest="abc",
+        search=FakeSearch(),
+        free_text_source_names=2,
+    )
+    assert TestClient(app).get("/healthz").json()["free_text_source_names"] == 2
+
+
+def test_search_failure_logs_the_exception_type_only(tmp_path, names, call_log, caplog):
+    question = "which customer bought the secret widget"
+    search = FakeSearch(raises=RuntimeError(question))
+    client = make_client(tmp_path, names, call_log, search)
+    with caplog.at_level("DEBUG"):
+        response = client.post("/v1/search", json=body(question=question))
+    assert response.status_code == 500
+    assert "RuntimeError" in caplog.text
+    assert question not in caplog.text
+    for record in caplog.records:
+        assert record.exc_info is None
+        assert question not in record.getMessage()
+
+
+def test_serve_reports_and_logs_the_free_text_count(
+    tmp_path, serve_env, monkeypatch, caplog
+):
+    tables = {
+        "t1": {
+            "id": "t1",
+            "name": "orders",
+            "schema_name": "sales",
+            "description": "Lists the orders of a customer.",
+            "columns": [],
+        }
+    }
+    monkeypatch.setattr(service, "default_load_tables", lambda _db: lambda _p: tables)
+    with caplog.at_level("INFO"):
+        assert qlik_main.main(serve_argv(tmp_path)) == 0
+    health = TestClient(serve_env[0]["app"]).get("/healthz").json()
+    assert health["free_text_source_names"] == 1
+    lines = [r.getMessage() for r in caplog.records if "free text" in r.getMessage()]
+    assert lines == ["free text source names: 1"]
+
+
+def test_serve_refuses_an_ontology_of_another_database(tmp_path, serve_env, capsys):
+    onto = tmp_path / "ontology.json"
+    doc = json.loads(onto.read_text())
+    doc["database_name"] = "other"
+    onto.write_text(json.dumps(doc))
+    assert qlik_main.main(serve_argv(tmp_path)) == 1
+    assert serve_env == []
+    assert "database_name" in capsys.readouterr().err

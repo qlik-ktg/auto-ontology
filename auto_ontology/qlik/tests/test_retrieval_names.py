@@ -226,3 +226,36 @@ def test_roles_key_fields_and_named_stems(names):
     assert not names.names_stem("rows of sales__customers_billto", "sales__customers")
     assert not names.names_stem("xsales__customers", "sales__customers")
     assert not names.names_stem("anything", "")
+
+
+def test_source_terms_follow_the_regex_case_rule(tmp_path):
+    # `re.IGNORECASE` matches U+0130, U+0131 and U+017F, which `.lower()` does
+    # not map back to the field names.
+    tables = [table("sales__x", [("Id", "idcol"), ("i", "icol"), ("s", "scol")])]
+    names = build(tmp_path, tables=tables)
+    assert names.source_terms("İd") == ["idcol"]
+    assert names.source_terms("ı") == ["icol"]
+    assert names.source_terms("ſ") == ["scol"]
+
+
+def test_load_refuses_an_ontology_of_another_database(tmp_path):
+    with pytest.raises(FrozenInputMismatch, match="database_name"):
+        build_for(tmp_path, database_name="another")
+
+
+def test_load_accepts_the_matching_database(tmp_path):
+    assert build_for(tmp_path, database_name="wwi").vectors == {
+        "QlikAttribute": 1,
+        "Term": 2,
+    }
+
+
+def build_for(tmp_path: Path, database_name: str) -> QlikNames:
+    build(tmp_path)  # writes the three files
+    return QlikNames.load(
+        tmp_path / "ontology.json",
+        tmp_path / "field_map.json",
+        tmp_path / "accepted.json",
+        "schema_prefixed",
+        database_name=database_name,
+    )

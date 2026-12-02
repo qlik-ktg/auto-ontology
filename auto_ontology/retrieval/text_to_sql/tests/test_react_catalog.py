@@ -568,6 +568,37 @@ def test_the_also_found_line_fits_inside_the_limit(
     assert "ALSO FOUND" in text
 
 
+def test_cap_takes_a_limit_and_names_unnamed_blocks_with_the_noun(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # `limit` overrides the configured cap, and `unnamed_noun` names the
+    # skipped blocks without a name, alone and after the named ones.
+    monkeypatch.setenv("TEXT_TO_SQL_REACT_MAX_OBSERVATION_CHARS", "10000")
+    first, second, third = "A" * 40, "B" * 40, "C" * 40
+    text, kept = tool._cap([first, second, third], limit=100, unnamed_noun="pairs")
+
+    assert len(text) <= 100
+    assert kept == {first: first}
+    assert text.endswith("… 2 pairs not shown; narrow the query to see them")
+
+    wide, wider = "B" * 200, "C" * 200
+    text, kept = tool._cap(
+        [first, wide, wider], names={wide: "TABLE b"}, limit=140, unnamed_noun="pairs"
+    )
+    assert len(text) <= 140
+    assert kept == {first: first}
+    assert text.endswith("see it: TABLE b; and 1 pairs")
+
+
+def test_missed_line_uses_the_noun() -> None:
+    assert tool._missed_line([], 0, "pairs") == ""
+    assert tool._missed_line([], 3, "pairs") == (
+        "… 3 pairs not shown; narrow the query to see them"
+    )
+    assert tool._missed_line(["x", "x"], 2, "pairs").endswith(": x; and 2 pairs")
+    assert tool._missed_line([], 1).startswith("… 1 join or similar lines")
+
+
 def test_a_table_shown_earlier_is_not_named_again(
     calls: dict, monkeypatch: pytest.MonkeyPatch
 ) -> None:

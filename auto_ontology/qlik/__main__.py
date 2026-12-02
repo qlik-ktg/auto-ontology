@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import sys
 from pathlib import Path
 
@@ -75,7 +76,11 @@ def _serve(args: argparse.Namespace) -> int:
 
     try:
         names = QlikNames.load(
-            args.ontology, args.field_map, args.qlik_attributes, args.naming
+            args.ontology,
+            args.field_map,
+            args.qlik_attributes,
+            args.naming,
+            database_name=args.database_name,
         )
         app_map = AppMap.load(args.app_map)
         digest = service.vector_digest(args.database_name)
@@ -89,6 +94,13 @@ def _serve(args: argparse.Namespace) -> int:
     except FrozenInputMismatch as refused:
         print(f"refused: {refused}", file=sys.stderr)
         return 1
+    # Ruling R-14: a lint, not a filter. A count only, logged once.
+    free_text = service.free_text_source_names(args.database_name, names)
+    logging.getLogger(__name__).log(
+        logging.WARNING if free_text else logging.INFO,
+        "free text source names: %d",
+        free_text,
+    )
     print(
         json.dumps(
             {
@@ -106,6 +118,7 @@ def _serve(args: argparse.Namespace) -> int:
         app_map=app_map,
         call_log=args.call_log,
         vector_digest=digest,
+        free_text_source_names=free_text,
     )
     uvicorn.run(app, host="127.0.0.1", port=args.port)
     return 0
