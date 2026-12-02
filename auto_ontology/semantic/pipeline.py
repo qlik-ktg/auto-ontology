@@ -334,14 +334,21 @@ def compile_semantic_layer(
     elif not failed_tables:
         logger.info("Compilation complete — %d table(s) processed", count)
 
-    if failed_tables:
-        # This pass must not be recorded as a success with tables missing.
-        raise TableCompilationError(sorted(failed_tables), count, len(tables))
     if qlik is not None and sql_attr_failures:
-        # Qlik mode: a term that lost its attribute call fails the build. A
-        # table failure above takes precedence, as the caller handles it.
-        raise QlikAttributeFailures(
+        # Qlik mode: a term that lost its attribute call fails the build now,
+        # before the caller spends model calls on the later stages. Name any
+        # failed tables too, so neither failure is hidden.
+        message = (
             f"{len(sql_attr_failures)} table(s) lost an attribute call; "
             f"see attribute_failures.json beside {qlik.candidates.name}"
         )
+        if failed_tables:
+            message += (
+                f"; {len(failed_tables)} table(s) also failed: "
+                f"{_summarize_table_names(sorted(failed_tables))}"
+            )
+        raise QlikAttributeFailures(message)
+    if failed_tables:
+        # This pass must not be recorded as a success with tables missing.
+        raise TableCompilationError(sorted(failed_tables), count, len(tables))
     return count

@@ -197,6 +197,52 @@ def test_failed_attribute_term_fails_the_build(qlik_env, one_table, monkeypatch)
     assert json.loads(failures.read_text()) == {"sales.orderlines": ["Order line"]}
 
 
+def test_attribute_failure_wins_over_a_failed_table(qlik_env, monkeypatch):
+    tables = [
+        {"id": "t1", "name": "orderlines", "schema_name": "sales"},
+        {"id": "t2", "name": "invoices", "schema_name": "sales"},
+    ]
+    monkeypatch.setattr(pipeline, "reset_sampling_breaker", lambda db: None)
+    monkeypatch.setattr(pipeline, "fetch_all_tables_without_term", lambda db: tables)
+    monkeypatch.setattr(
+        pipeline, "fetch_table_context", lambda tid: {"columns": [{"name": "q"}]}
+    )
+    monkeypatch.setattr(pipeline, "is_distinct_value_probing_enabled", lambda: False)
+    monkeypatch.setattr(pipeline, "is_semantic_fk_db_query_prevented", lambda: True)
+    monkeypatch.setattr(pipeline, "is_cancelled", lambda: False)
+
+    def process(table, *args, **kwargs):
+        if table["name"] == "invoices":
+            raise RuntimeError("table failed")
+        return ProcessTableResult(sql_attr_failed_terms=["Order line"])
+
+    monkeypatch.setattr(pipeline, "process_table", process)
+    with pytest.raises(QlikAttributeFailures, match="sales.invoices"):
+        pipeline.compile_semantic_layer("wwi", domain_summary=SUMMARY, embedder=None)
+    failures = qlik_env.candidates.parent / "attribute_failures.json"
+    assert json.loads(failures.read_text()) == {"sales.orderlines": ["Order line"]}
+
+
+def test_mixed_outcomes_stop_before_later_stages(qlik_env, stages, monkeypatch):
+    def lost(*args, **kwargs):
+        stages.calls.append("compile_semantic_layer")
+        raise QlikAttributeFailures("1 table(s) lost an attribute call")
+
+    monkeypatch.setattr(semantic_compile, "compile_semantic_layer", lost)
+    with pytest.raises(QlikAttributeFailures):
+        run_semantic_compilation("wwi")
+    assert stages.calls == ["compile_semantic_layer"]
+
+
+def test_upstream_failed_table_still_raises_table_error(one_table, monkeypatch):
+    def process(*args, **kwargs):
+        raise RuntimeError("table failed")
+
+    monkeypatch.setattr(pipeline, "process_table", process)
+    with pytest.raises(pipeline.TableCompilationError):
+        pipeline.compile_semantic_layer("wwi", domain_summary=SUMMARY, embedder=None)
+
+
 def test_no_proposal_is_not_a_failure(qlik_env, one_table, monkeypatch):
     monkeypatch.setattr(pipeline, "process_table", table_result())
     assert (
