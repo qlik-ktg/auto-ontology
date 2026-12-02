@@ -302,7 +302,7 @@ def _prompt_fields(
     found: list[tuple[dict[str, Any], SourceColumn, QlikRef]] = []
     seen: set[str] = set()
     for col in columns:
-        source = SourceColumn(schema_name or "main", table_name, col["name"])
+        source = SourceColumn(schema_name or "", table_name, col["name"])
         ref = fmap.primary(source)
         if ref is None or ref.field in seen:
             continue

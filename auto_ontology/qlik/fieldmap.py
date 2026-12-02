@@ -20,6 +20,10 @@ class FieldMapError(ValueError):
     """The field map file is unusable. The message starts with a short code."""
 
 
+# The schema of every source table under plain naming.
+PLAIN_SCHEMA = "main"
+
+
 @dataclass(frozen=True)
 class SourceColumn:
     schema: str
@@ -41,13 +45,9 @@ class QlikRef:
     role: str
 
 
-def _norm(col: SourceColumn) -> SourceColumn:
-    return SourceColumn(*col._key())
-
-
 def _split(source_table: str, naming: str) -> tuple[str, str]:
     if naming == "plain":
-        return ("main", source_table.lower())
+        return (PLAIN_SCHEMA, source_table.lower())
     schema, sep, table = source_table.partition("__")
     if not sep or not schema or not table:
         raise FieldMapError(f"source_table: {source_table!r} has no '__' separator")
@@ -67,7 +67,9 @@ class FieldMap:
         derived: dict[SourceColumn, list[QlikRef]],
         key_fields: dict[str, list[SourceColumn]],
         all_fields: set[str],
+        naming: str = "schema_prefixed",
     ) -> None:
+        self.naming = naming
         self.sha256 = sha256
         self._stems = stems
         self._values = values
@@ -144,20 +146,35 @@ class FieldMap:
             {col: _order(refs) for col, refs in derived.items()},
             key_fields,
             all_fields,
+            naming,
         )
 
+    def column_key(self, col: SourceColumn) -> tuple[str, str, str]:
+        """The lower-case key under which this map indexes *col*.
+
+        A plain field map has no schemas: every source table sits under
+        `main`, so the schema of *col* is ignored. Under `schema_prefixed`
+        the key is `col._key()`.
+        """
+        schema, table, column = col._key()
+        return (PLAIN_SCHEMA if self.naming == "plain" else schema, table, column)
+
+    def _norm(self, col: SourceColumn) -> SourceColumn:
+        return SourceColumn(*self.column_key(col))
+
     def refs(self, col: SourceColumn) -> list[QlikRef]:
-        return list(self._values.get(_norm(col), []))
+        return list(self._values.get(self._norm(col), []))
 
     def derived_refs(self, col: SourceColumn) -> list[QlikRef]:
-        return list(self._derived.get(_norm(col), []))
+        return list(self._derived.get(self._norm(col), []))
 
     def primary(self, col: SourceColumn) -> QlikRef | None:
-        refs = self._values.get(_norm(col))
+        refs = self._values.get(self._norm(col))
         return refs[0] if refs else None
 
     def stems(self, schema: str, table: str) -> list[str]:
-        return list(self._stems.get((schema.lower(), table.lower()), []))
+        key = self.column_key(SourceColumn(schema, table, ""))
+        return list(self._stems.get((key[0], key[1]), []))
 
     def key_fields(self) -> dict[str, list[SourceColumn]]:
         return {field: list(cols) for field, cols in self._key_fields.items()}

@@ -309,3 +309,37 @@ def test_duplicated_original_row_does_not_make_the_group_ambiguous(
     report = resolve_bridge_fks("wwi", fm, merge=lambda c, a: True)
     assert [d[2] for d in groups.defaults] == ["col:customers.deliverycityid"]
     assert report["join_defaults"] == 1 and report["ambiguous_default"] == []
+
+
+def test_plain_naming_orients_an_edge_for_a_public_schema_catalog(
+    tmp_path, monkeypatch
+):
+    tables = [
+        table("cities", [("cityid", "cityid")]),
+        table("customers", [("cityid", "cityid"), ("name", "name")]),
+    ]
+    fm = FieldMap.load(write_fm(tmp_path, tables=tables), "plain")
+    rows = [
+        {
+            "schema_name": "public",
+            "table_id": f"tbl:{name}",
+            "table_name": name,
+            "pk": pk,
+            "column_id": f"col:{name}.{column}",
+            "column_name": column,
+        }
+        for name, pk, columns in (
+            ("cities", ["cityid"], ["cityid"]),
+            ("customers", ["customerid"], ["cityid", "name"]),
+        )
+        for column in columns
+    ]
+    monkeypatch.setattr(bridge_fks, "_catalog_rows", lambda db: rows)
+    monkeypatch.setattr(bridge_fks, "find_column_attribute_by_column_id", _attribute_of)
+    merged = []
+    report = resolve_bridge_fks(
+        "db", fm, merge=lambda c, a: merged.append((c, a)) or True
+    )
+    assert merged == [("col:customers.cityid", "attr:cities.cityid")]
+    assert report["written"] == 1
+    assert report["unoriented"] == [] and report["unresolved"] == []

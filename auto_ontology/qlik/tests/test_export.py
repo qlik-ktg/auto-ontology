@@ -259,6 +259,25 @@ def test_tables_and_columns_carry_their_stems_and_fields(fm):
     assert "col:customers.creditlimit" in overlay["unmapped"]["columns"]
 
 
+def test_plain_naming_maps_a_public_schema_catalog(tmp_path):
+    from auto_ontology.qlik.fieldmap import FieldMap
+    from auto_ontology.qlik.tests.conftest import table
+
+    plain = FieldMap.load(
+        write_fm(tmp_path, [table("customers", [("cust_name", "customername")])]),
+        "plain",
+    )
+    document = doc_with_term(["col:customers.customername"])
+    for schema in document["data_layer"]["databases"][0]["schemas"]:
+        schema["name"] = "public"
+    overlay = qlik_overlay(document, plain, [])
+    assert overlay["tables"] == {"tbl:customers": ["customers"]}
+    assert overlay["columns"]["col:customers.customername"] == [
+        {"stem": "customers", "field": "cust_name", "role": "original"}
+    ]
+    assert overlay["unmapped"]["terms"] == []
+
+
 def test_a_table_without_a_stem_is_unmapped(fm):
     document = _document()
     document["data_layer"]["databases"][0]["schemas"][0]["tables"][0]["name"] = "other"

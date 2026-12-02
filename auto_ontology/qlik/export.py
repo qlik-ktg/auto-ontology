@@ -124,7 +124,7 @@ def qlik_overlay(document: dict, fmap: FieldMap, qlik_attributes: list[dict]) ->
     unmapped_columns: list[str] = []
 
     for schema, table in _tables(document):
-        schema_name = schema["name"] or "main"
+        schema_name = schema["name"]
         stems = fmap.stems(schema_name, table["name"])
         if stems:
             tables[table["id"]] = stems

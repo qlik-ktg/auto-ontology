@@ -48,10 +48,10 @@ def _catalog_rows(database_name: str) -> list[dict[str, Any]]:
     return _export_catalog([str(found[0]["id"])])
 
 
-def _key(row: dict[str, Any]) -> tuple[str, str, str]:
-    return SourceColumn(
-        row["schema_name"], row["table_name"], row["column_name"]
-    )._key()
+def _key(fmap: FieldMap, row: dict[str, Any]) -> tuple[str, str, str]:
+    return fmap.column_key(
+        SourceColumn(row["schema_name"], row["table_name"], row["column_name"])
+    )
 
 
 def _label(col: SourceColumn) -> str:
@@ -59,7 +59,7 @@ def _label(col: SourceColumn) -> str:
 
 
 def _index(
-    rows: list[dict[str, Any]],
+    fmap: FieldMap, rows: list[dict[str, Any]]
 ) -> tuple[dict[tuple[str, str, str], dict[str, Any]], set[tuple[str, str, str]]]:
     """Catalog rows by lower-case column key, and the keys of target columns.
 
@@ -70,7 +70,7 @@ def _index(
     by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
     primary: set[tuple[str, str, str]] = set()
     for row in rows:
-        key = _key(row)
+        key = _key(fmap, row)
         by_key.setdefault(key, row)
         names = [str(name).lower() for name in (row.get("pk") or [])]
         if names == [key[2]]:
@@ -91,7 +91,7 @@ def resolve_bridge_fks(
     `{"source_table": "<schema>.<table>", "target_attribute_id": ...}`, with the
     table spelled as the catalog spells it.
     """
-    by_key, primary = _index(_catalog_rows(database_name))
+    by_key, primary = _index(fmap, _catalog_rows(database_name))
 
     written = 0
     unoriented: list[str] = []
@@ -100,18 +100,18 @@ def resolve_bridge_fks(
 
     for field in sorted(key_fields):
         columns = key_fields[field]
-        targets = [c for c in columns if c._key() in primary]
+        targets = [c for c in columns if fmap.column_key(c) in primary]
         if len(targets) != 1:
             unoriented.append(field)
             continue
         target = targets[0]
         target_attribute = find_column_attribute_by_column_id(
-            by_key[target._key()]["column_id"]
+            by_key[fmap.column_key(target)]["column_id"]
         )
         for source in columns:
             if source == target:
                 continue
-            row = by_key.get(source._key())
+            row = by_key.get(fmap.column_key(source))
             if row is None:
                 reason = "no_column"
             elif target_attribute is None:

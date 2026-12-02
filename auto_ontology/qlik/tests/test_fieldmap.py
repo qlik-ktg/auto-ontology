@@ -167,3 +167,39 @@ def test_source_column_compares_in_lower_case():
         "customername",
     )
     assert {lower: 1}[mixed] == 1
+
+
+def test_plain_lookups_ignore_the_schema(tmp_path):
+    fm = FieldMap.load(
+        write_fm(tmp_path, tables=[table("frpm", fields=[("frpm_cds", "cds")])]),
+        "plain",
+    )
+    for schema in ("public", "main", "PUBLIC"):
+        col = SourceColumn(schema, "frpm", "cds")
+        assert fm.refs(col) == fm.refs(SourceColumn("main", "frpm", "cds"))
+        assert [r.field for r in fm.refs(col)] == ["frpm_cds"]
+        assert fm.primary(col).field == "frpm_cds"
+        assert fm.stems(schema, "frpm") == ["frpm"]
+    assert fm.column_key(SourceColumn("public", "frpm", "cds")) == (
+        "main",
+        "frpm",
+        "cds",
+    )
+
+
+def test_plain_derived_lookups_ignore_the_schema(tmp_path):
+    t = table("lines", fields=[("lines_key", ["a", "b"], True)])
+    fm = FieldMap.load(write_fm(tmp_path, tables=[t]), "plain")
+    assert [r.field for r in fm.derived_refs(SourceColumn("public", "lines", "a"))] == [
+        "lines_key"
+    ]
+
+
+def test_schema_prefixed_lookups_still_use_the_schema(fm):
+    assert fm.refs(SourceColumn("public", "customers", "customername")) == []
+    assert fm.stems("public", "customers") == []
+    assert fm.column_key(SourceColumn("Sales", "Customers", "X")) == (
+        "sales",
+        "customers",
+        "x",
+    )
