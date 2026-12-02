@@ -59,16 +59,32 @@ class Colour(StrictLLMOutputModel):
     name: str
 
 
-_REAL_RESOLVER_FACTORY = botocore.credentials.create_credential_resolver
-_SESSION_AT_IMPORT = boto3.DEFAULT_SESSION
+_ISOLATED_ENV_NAMES = (
+    *AWS_ENV_NAMES,
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "AWS_CONFIG_FILE",
+    "BOTO_CONFIG",
+    "AWS_EC2_METADATA_DISABLED",
+)
 
 
 @pytest.fixture(scope="module", autouse=True)
 def _nothing_leaks_out_of_this_module():
-    """After the last test, the real resolver and the cached session are back."""
+    """After the last test, the resolver, the cached session and the environment
+    are as they were before the first test.
+
+    The baseline is taken here, not at import: another test module can change
+    the cached session between collection and the first test of this module.
+    Environment values are compared, never printed.
+    """
+    resolver_factory = botocore.credentials.create_credential_resolver
+    session = boto3.DEFAULT_SESSION
+    env = {name: os.environ.get(name) for name in _ISOLATED_ENV_NAMES}
     yield
-    assert botocore.credentials.create_credential_resolver is _REAL_RESOLVER_FACTORY
-    assert boto3.DEFAULT_SESSION is _SESSION_AT_IMPORT
+    assert botocore.credentials.create_credential_resolver is resolver_factory
+    assert boto3.DEFAULT_SESSION is session
+    changed = [n for n in _ISOLATED_ENV_NAMES if os.environ.get(n) != env[n]]
+    assert changed == []
 
 
 def _isolate_aws(monkeypatch: pytest.MonkeyPatch, directory) -> None:
@@ -85,9 +101,15 @@ def _isolate_aws(monkeypatch: pytest.MonkeyPatch, directory) -> None:
     ``boto3.DEFAULT_SESSION`` caches a session, and so its credential resolver.
     It is reset for the test, and ``monkeypatch`` puts the previous value back,
     so the empty resolver cannot leak into a later test.
+
+    Each variable is set before it is removed. ``delenv`` records nothing for
+    an absent variable, so without the ``setenv`` a value that the code under
+    test writes (``AWS_BEARER_TOKEN_BEDROCK``, copied from ``AWS_API_KEY``)
+    would stay in ``os.environ`` after the test.
     """
     for name in AWS_ENV_NAMES:
-        monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
     empty = directory
     for name, file_name in (
         ("AWS_SHARED_CREDENTIALS_FILE", "credentials"),
