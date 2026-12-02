@@ -92,7 +92,7 @@ from auto_ontology.semantic.visit_enter import (
     execute_capped,
     probe_ascending_distinct_values,
 )
-from auto_ontology.utils.embedding import EmbedParams
+from auto_ontology.utils.embedding import EmbedParams, embedding_enabled
 from auto_ontology.utils.llm_invoke import (
     get_llm_client,
     invoke_with_structured_output,
@@ -114,7 +114,6 @@ logger = logging.getLogger(__name__)
 
 _EMBED_ENDPOINT = resolve("EMBED", "ENDPOINT")
 _EMBED_MODEL = resolve("EMBED", "MODEL")
-_NVIDIA_API_KEY = resolve("EMBED", "API_KEY")
 _WORKERS = 2
 _SYSTEM_PROMPT = """\
 You are a database schema expert. You will be given a foreign-key column \
@@ -503,8 +502,8 @@ def _resolve_connector(database_name: str) -> SQLDatabase | None:
 
 
 def _build_retriever(database_name: str) -> Retriever | None:
-    """Build a Retriever backed by the semantic VDB, or None when the API key is absent."""
-    if not _NVIDIA_API_KEY:
+    """Build a Retriever backed by the semantic VDB, or None when embedding is disabled."""
+    if not embedding_enabled():
         return None
 
     return Retriever(
@@ -512,7 +511,7 @@ def _build_retriever(database_name: str) -> Retriever | None:
         EmbedParams(
             model_name=_EMBED_MODEL,
             embed_invoke_url=_EMBED_ENDPOINT,
-            api_key=_NVIDIA_API_KEY,
+            api_key=resolve("EMBED", "API_KEY"),
         ),
     )
 

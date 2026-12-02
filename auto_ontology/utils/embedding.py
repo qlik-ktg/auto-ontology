@@ -23,6 +23,7 @@ from __future__ import annotations
 import itertools
 import logging
 import math
+import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -50,7 +51,11 @@ InputType = Literal["passage", "query"]
 # honour ``input_type`` get slightly worse with the prefix added on top. Only
 # the inference-api nvfp4 deployment drops it: the hosted
 # ``nvidia/nemotron-3.5-embed-1b`` on build.nvidia.com honours ``input_type``.
-_TEXT_PREFIXED_MODELS = ("nemotron-3.5-embed-1b-nvfp4",)
+_TEXT_PREFIXED_MODELS = (
+    "nemotron-3.5-embed-1b-nvfp4",
+    # Q8_0 GGUF served by a local llama.cpp server, which ignores ``input_type``.
+    "nemotron-3.5-embed-1b-q8_0",
+)
 
 # Each field falls back to DEFAULT_MODELS_<field>.
 _EMBED_ENDPOINT = resolve("EMBED", "ENDPOINT")
@@ -96,6 +101,19 @@ class EmbedParams:
     inference_batch_size: int = 32
     nim_http_max_concurrent: int = 32
     request_timeout_s: float = 600.0
+
+
+def embedding_enabled() -> bool:
+    """True when an embedding key is set or a local endpoint is named.
+
+    A local server (for example llama.cpp) needs no key, so ``EMBED_ENDPOINT``
+    alone enables embedding. It is read from the environment, not through
+    ``resolve``: ``resolve`` falls back to a hosted default endpoint, so its
+    result is never empty.
+    """
+    return bool(resolve("EMBED", "API_KEY")) or bool(
+        os.environ.get("EMBED_ENDPOINT", "").strip()
+    )
 
 
 def get_embed_params() -> EmbedParams:
