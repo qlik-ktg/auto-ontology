@@ -66,6 +66,51 @@ def _export(args: argparse.Namespace) -> int:
     return 1 if not vectors["Term"] or not vectors["ColumnAttribute"] else 0
 
 
+def _serve(args: argparse.Namespace) -> int:
+    import uvicorn
+
+    from auto_ontology.qlik.retrieval import service
+    from auto_ontology.qlik.retrieval.app_map import AppMap
+    from auto_ontology.qlik.retrieval.names import FrozenInputMismatch, QlikNames
+
+    try:
+        names = QlikNames.load(
+            args.ontology, args.field_map, args.qlik_attributes, args.naming
+        )
+        app_map = AppMap.load(args.app_map)
+        digest = service.vector_digest(args.database_name)
+        service.check_start(
+            args.database_name,
+            names,
+            counts=service.default_counts,
+            digest=digest,
+            expected_digest=args.vector_digest,
+        )
+    except FrozenInputMismatch as refused:
+        print(f"refused: {refused}", file=sys.stderr)
+        return 1
+    print(
+        json.dumps(
+            {
+                "database_name": args.database_name,
+                "vector_digest": digest,
+                "vectors": names.vectors,
+            },
+            sort_keys=True,
+        ),
+        flush=True,
+    )
+    app = service.create_app(
+        database_name=args.database_name,
+        names=names,
+        app_map=app_map,
+        call_log=args.call_log,
+        vector_digest=digest,
+    )
+    uvicorn.run(app, host="127.0.0.1", port=args.port)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m auto_ontology.qlik")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -86,6 +131,23 @@ def main(argv: list[str] | None = None) -> int:
     export.add_argument("--qlik-attributes", required=True, type=Path)
     export.add_argument("--out", required=True, type=Path)
     export.set_defaults(handler=_export)
+    serve = commands.add_parser(
+        "serve",
+        help="serve the Qlik ontology search on 127.0.0.1, for one database",
+    )
+    serve.add_argument("--database-name", required=True)
+    serve.add_argument("--ontology", required=True, type=Path)
+    serve.add_argument("--qlik-attributes", required=True, type=Path)
+    serve.add_argument("--field-map", required=True, type=Path)
+    serve.add_argument("--naming", required=True, choices=("schema_prefixed", "plain"))
+    serve.add_argument("--app-map", required=True, type=Path)
+    serve.add_argument("--call-log", required=True, type=Path)
+    serve.add_argument(
+        "--vector-digest",
+        help="refuse to start when the vector digest differs from this value",
+    )
+    serve.add_argument("--port", type=int, default=3011)
+    serve.set_defaults(handler=_serve)
     args = parser.parse_args(argv)
     return args.handler(args)
 
