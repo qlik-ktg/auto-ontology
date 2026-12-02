@@ -29,7 +29,14 @@ USAGE_LOG_ENV = "AOQ_USAGE_LOG"
 
 
 class UsageLog(BaseCallbackHandler):
-    """Append one JSON line to *path* for every model call."""
+    """Append one JSON line to *path* for every model call.
+
+    ``raise_error = True`` makes LangChain re-raise a failed write instead of
+    logging it, so a call whose usage record is lost fails. The build checks the
+    log for calls that stopped at ``max_tokens``, and a silent loss would hide one.
+    """
+
+    raise_error = True
 
     def __init__(self, path: str | os.PathLike[str]) -> None:
         self.path = Path(path)

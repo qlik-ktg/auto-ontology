@@ -44,6 +44,8 @@ AWS_ENV_NAMES = (
     "AWS_ACCESS_KEY_ID",
     "AWS_SECRET_ACCESS_KEY",
     "AWS_SESSION_TOKEN",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
     "AWS_DEFAULT_REGION",
     "AOQ_USAGE_LOG",
 )
@@ -54,10 +56,24 @@ class Colour(StrictLLMOutputModel):
 
 
 @pytest.fixture(autouse=True)
-def _clean_aws_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Start every test with no ambient AWS or usage-log variable."""
+def _clean_aws_env(monkeypatch: pytest.MonkeyPatch, tmp_path_factory) -> None:
+    """Start every test with no ambient AWS credential or usage-log variable.
+
+    Client construction runs before the ``before-send`` stub. So this also cuts
+    every other way botocore finds credentials: the shared credentials and
+    config files (pointed at empty files), a credential process, the container
+    credential endpoints and instance metadata.
+    """
     for name in AWS_ENV_NAMES:
         monkeypatch.delenv(name, raising=False)
+    empty = tmp_path_factory.mktemp("aws")
+    for name, file_name in (
+        ("AWS_SHARED_CREDENTIALS_FILE", "credentials"),
+        ("AWS_CONFIG_FILE", "config"),
+    ):
+        (empty / file_name).write_text("")
+        monkeypatch.setenv(name, str(empty / file_name))
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
     monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
 
 
@@ -205,7 +221,8 @@ def test_structured_output_forces_no_tool():
     assert "toolChoice" not in str(bound.first.kwargs)
 
 
-def test_structured_output_request_has_a_tool_and_no_tool_choice():
+def test_structured_output_request_has_a_tool_and_no_tool_choice(monkeypatch):
+    monkeypatch.setenv("AWS_API_KEY", "SENTINEL-aws-0009")
     llm = _client()
     reply = {
         **stub_converse_reply(),
@@ -393,6 +410,17 @@ def test_summarize_usage_totals(tmp_path):
         "max_seconds": summary["max_seconds"],
         "stopped_at_max_tokens": 1,
     }
+
+
+def test_a_failed_usage_write_fails_the_model_call(monkeypatch, tmp_path):
+    blocker = tmp_path / "not-a-directory"
+    blocker.write_text("")
+    monkeypatch.setenv("AOQ_USAGE_LOG", str(blocker / "u.jsonl"))  # parent is a file
+    monkeypatch.setenv("AWS_API_KEY", "SENTINEL-aws-0008")
+    llm = _client()
+    _stub_send(llm, stub_converse_reply(), [])
+    with pytest.raises(OSError):
+        llm.invoke([HumanMessage("hi")])
 
 
 def test_usage_callbacks_follow_the_environment(monkeypatch, tmp_path):
