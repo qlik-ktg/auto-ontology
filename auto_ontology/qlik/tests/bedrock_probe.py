@@ -19,11 +19,18 @@ Run it from the fork worktree, with the owner's AWS credentials in the shell:
         --field-map <field_map.json> --dsn postgresql:///wideworldimporters \\
         --scratch <scratch>
 
-It sets the probe bounds before it imports the LLM module: a 600 s timeout
-(`LLM_INVOKE_TIMEOUT_S`), and the module's 32,000-token floor for Bedrock
-(`BEDROCK_MIN_MAX_TOKENS`). It prints the usage totals from `AOQ_USAGE_LOG` and
-the output tokens and seconds of each call. It stops with exit code 2 when a
-call stopped at `max_tokens`. It prints no credential and no prompt.
+Before it imports any LLM module, it sets `PYTHON_DOTENV_DISABLED=1`, both model
+settings (`REASONING_MODEL` and `NON_REASONING_MODEL`) to `PROBE_MODEL`, and the
+600 s timeout (`LLM_INVOKE_TIMEOUT_S`). Those modules read the settings when they
+are imported. After the import, it checks the timeout and the 32,000-token floor
+for Bedrock (`BEDROCK_MIN_MAX_TOKENS`). It needs `AOQ_USAGE_LOG` to name a new or
+empty file.
+
+After each call it reads the usage log and decides with `probe_status`. It stops
+at the first call that stopped at `max_tokens` (exit status 2, naming the call).
+It exits with status 1 when a call failed or is missing from the log, and with 0
+only when all nine measurements exist. It prints counts, tokens, seconds and
+variable names. It prints no credential, no prompt and no error text.
 """
 
 from __future__ import annotations
@@ -34,9 +41,43 @@ import os
 import sys
 from pathlib import Path
 
+PROBE_MODEL = "bedrock/us.anthropic.claude-sonnet-5-5"
 PROBE_TIMEOUT_S = "600"
+PROBE_MAX_TOKENS = 32000
+EXPECTED_CALLS = 9
+CREDENTIAL_VARIABLES = ("AWS_BEARER_TOKEN_BEDROCK", "AWS_API_KEY", "AWS_PROFILE")
 SAMPLES_PER_COLUMN = 5
 TABLES_PER_RUN = 3
+
+
+def probe_status(records: list[dict], expected: int) -> tuple[int, str]:
+    """The exit status and a message for the usage records read so far.
+
+    *records* are the lines of the usage log. *expected* is the number of calls
+    made so far. Status 2: some call stopped at `max_tokens`; the message names
+    the first such call. Status 1: a call failed, or the log does not hold
+    exactly *expected* records (a missing call, or a retry). Status 0: all
+    *expected* measurements exist. The message holds counts only.
+    """
+    for number, record in enumerate(records, start=1):
+        if record.get("stop_reason") == "max_tokens":
+            return 2, f"call {number} stopped at max_tokens"
+    failed = [n for n, r in enumerate(records, start=1) if r.get("error")]
+    if failed:
+        return 1, f"call {failed[0]} failed ({len(failed)} failed call(s))"
+    if len(records) != expected:
+        return 1, f"expected {expected} usage record(s), found {len(records)}"
+    return 0, f"{expected} measurement(s) complete"
+
+
+def _read_records(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    return [
+        json.loads(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
 
 
 def _quote(identifier: str) -> str:
@@ -59,13 +100,25 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--scratch", required=True, type=Path)
     args = parser.parse_args(argv)
 
-    # The LLM module reads its timeout when it is imported, so set it first.
-    os.environ["LLM_INVOKE_TIMEOUT_S"] = PROBE_TIMEOUT_S
-    usage_path = os.environ.get("AOQ_USAGE_LOG")
-    if not usage_path:
+    usage_env = os.environ.get("AOQ_USAGE_LOG")
+    if not usage_env:
         print("AOQ_USAGE_LOG is not set", file=sys.stderr)
         return 1
+    usage_path = Path(usage_env)
+    if _read_records(usage_path):
+        print("AOQ_USAGE_LOG names a non-empty file", file=sys.stderr)
+        return 1
+    if not any(os.environ.get(name) for name in CREDENTIAL_VARIABLES):
+        print("none of " + ", ".join(CREDENTIAL_VARIABLES) + " is set", file=sys.stderr)
+        return 1
     args.scratch.mkdir(parents=True, exist_ok=True)
+
+    # The LLM modules read these settings when they are imported, so set them
+    # before any import below.
+    os.environ["PYTHON_DOTENV_DISABLED"] = "1"
+    os.environ["REASONING_MODEL"] = PROBE_MODEL
+    os.environ["NON_REASONING_MODEL"] = PROBE_MODEL
+    os.environ["LLM_INVOKE_TIMEOUT_S"] = PROBE_TIMEOUT_S
 
     from auto_ontology.connectors.postgres import PostgresDatabase
     from auto_ontology.qlik.attributes import CandidateSink, propose_qlik_attributes
@@ -74,7 +127,15 @@ def main(argv: list[str] | None = None) -> int:
     from auto_ontology.semantic.deterministic import describe_columns
     from auto_ontology.semantic.models import ColumnAttributeSpec
     from auto_ontology.semantic.term_extractor import extract_term
+    from auto_ontology.utils import llm_invoke
     from auto_ontology.utils.usage_log import summarize_usage
+
+    if (
+        llm_invoke.LLM_INVOKE_TIMEOUT_S != int(PROBE_TIMEOUT_S)
+        or llm_invoke.BEDROCK_MIN_MAX_TOKENS != PROBE_MAX_TOKENS
+    ):
+        print("the probe bounds are not in effect", file=sys.stderr)
+        return 1
 
     fmap = FieldMap.load(args.field_map, args.naming)
     db = PostgresDatabase(args.dsn)
@@ -86,8 +147,32 @@ def main(argv: list[str] | None = None) -> int:
         if fmap.primary(source) is not None:
             mapped.setdefault(key, []).append(row.column_name)
     chosen = sorted(mapped, key=lambda k: (-len(mapped[k]), k))[:TABLES_PER_RUN]
+    if len(chosen) * 3 != EXPECTED_CALLS:
+        print(f"found {len(chosen)} table(s), need {TABLES_PER_RUN}", file=sys.stderr)
+        return 1
 
     sink = CandidateSink(args.scratch / "probe_candidates.jsonl")
+    calls_made = 0
+
+    def check(label: str) -> int | None:
+        """After one call: print its record, and return an exit status to stop."""
+        nonlocal calls_made
+        calls_made += 1
+        records = _read_records(usage_path)
+        status, message = probe_status(records, calls_made)
+        if len(records) >= calls_made:
+            record = records[calls_made - 1]
+            print(
+                f"call {calls_made} ({label}): "
+                f"output_tokens={record.get('output_tokens')} "
+                f"seconds={record.get('seconds')} "
+                f"stop_reason={record.get('stop_reason')}"
+            )
+        if status:
+            print(f"stopped: {message}", file=sys.stderr)
+            return status
+        return None
+
     for schema, table_name in chosen:
         frame = columns[
             (columns.table_schema == schema) & (columns.table_name == table_name)
@@ -101,14 +186,21 @@ def main(argv: list[str] | None = None) -> int:
             for row in frame.itertuples()
         ]
         table = {"name": table_name, "description": ""}
-
         specs = [
             ColumnAttributeSpec(
                 source_column=c["name"], name=c["name"], datatype=c["data_type"]
             )
             for c in cols
         ]
-        terms = extract_term(table, {}, specs)
+        label = f"{schema}.{table_name}"
+
+        try:
+            terms = extract_term(table, {}, specs)
+        except Exception as exc:  # the type only: a message can carry a credential
+            print(f"term call raised {type(exc).__name__}", file=sys.stderr)
+            return 1
+        if (stop := check(f"{label} terms")) is not None:
+            return stop
         first = terms.terms[0] if terms.terms else None
         term = {
             "id": f"probe:{schema}.{table_name}",
@@ -130,36 +222,36 @@ def main(argv: list[str] | None = None) -> int:
             }
             for c in cols[: attribute_descriptions._BATCH_SIZE]
         ]
-        describe_columns(
-            attribute_descriptions._SYSTEM,
-            attribute_descriptions._prompt(batch, {}, {}),
-            [row["column_name"] for row in batch],
-        )
+        try:
+            describe_columns(
+                attribute_descriptions._SYSTEM,
+                attribute_descriptions._prompt(batch, {}, {}),
+                [row["column_name"] for row in batch],
+            )
+        except Exception as exc:
+            print(f"description call raised {type(exc).__name__}", file=sys.stderr)
+            return 1
+        if (stop := check(f"{label} descriptions")) is not None:
+            return stop
 
-        propose_qlik_attributes(
-            table,
-            cols,
-            schema,
-            term,
-            database_name="wideworldimporters",
-            fmap=fmap,
-            sink=sink,
-        )
+        try:
+            propose_qlik_attributes(
+                table,
+                cols,
+                schema,
+                term,
+                database_name="wideworldimporters",
+                fmap=fmap,
+                sink=sink,
+            )
+        except Exception as exc:
+            print(f"proposal call raised {type(exc).__name__}", file=sys.stderr)
+            return 1
+        if (stop := check(f"{label} proposals")) is not None:
+            return stop
 
-    rows = [
-        json.loads(line)
-        for line in Path(usage_path).read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-    for number, row in enumerate(rows, start=1):
-        print(
-            f"call {number}: output_tokens={row['output_tokens']} "
-            f"seconds={row['seconds']} stop_reason={row['stop_reason']} "
-            f"error={row['error']}"
-        )
-    totals = summarize_usage(usage_path)
-    print(json.dumps(totals, sort_keys=True))
-    return 2 if totals["stopped_at_max_tokens"] else 0
+    print(json.dumps(summarize_usage(usage_path), sort_keys=True))
+    return 0
 
 
 if __name__ == "__main__":
