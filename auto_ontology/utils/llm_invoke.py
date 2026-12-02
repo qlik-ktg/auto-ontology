@@ -11,7 +11,7 @@ import random
 import threading
 import time
 import weakref
-from typing import Iterator, Type, TypeVar
+from typing import Iterator, MutableMapping, Type, TypeVar
 
 import requests as _requests
 from langchain_core.language_models import BaseChatModel
@@ -45,7 +45,18 @@ class StrictLLMOutputModel(BaseModel):
 
 
 RETRY_MAX_ATTEMPTS = 3
-LLM_INVOKE_TIMEOUT_S = int(os.environ.get("LLM_INVOKE_TIMEOUT_S", "120"))
+# Probe value. The Qlik build sets the measured value (plan 3, Task 6 step 5):
+# max(120, 3 x the longest measured call), rounded up to a multiple of 30.
+LLM_INVOKE_TIMEOUT_S = int(os.environ.get("LLM_INVOKE_TIMEOUT_S", "600"))
+
+# Bedrock models are named ``bedrock/<model id>``.
+BEDROCK_PREFIX = "bedrock/"
+# Floor for ``max_tokens`` on a Bedrock client. Adaptive thinking at high effort
+# spends output tokens before the answer, and a call that stops at ``max_tokens``
+# fails the build. Probe value. The Qlik build sets the measured value (plan 3,
+# Task 6 step 5): max(8192, 4 x the largest measured output), rounded up to a
+# multiple of 1,024.
+BEDROCK_MIN_MAX_TOKENS = 32000
 
 # Concurrent LLM requests are unbounded here by default. A process-wide cap used
 # to live at this call site, defaulting to 6, to stop semantic compilation's
@@ -148,6 +159,12 @@ _RETRYABLE_TOKENS = (
     "timed out",
     "APITimeoutError",
     "ReadTimeout",
+    # Bedrock transient errors. botocore makes one attempt, so this loop owns
+    # every retry.
+    "ThrottlingException",
+    "ServiceUnavailableException",
+    "ModelNotReadyException",
+    "ReadTimeoutError",
     # Azure / LiteLLM connection failures
     "Connection error",
     "APIConnectionError",
@@ -172,6 +189,8 @@ _RETRYABLE_EXCEPTION_TYPES = frozenset(
         "APITimeoutError",
         "RateLimitError",
         "ServiceUnavailableError",
+        # botocore's read timeout. Its message names the endpoint, not the class.
+        "ReadTimeoutError",
     }
 )
 
@@ -211,6 +230,55 @@ _NON_REASONING_MODEL_NAME = resolve("NON_REASONING", "MODEL")
 _NON_REASONING_API_KEY = resolve("NON_REASONING", "API_KEY")
 
 
+def normalize_bedrock_credentials(
+    env: MutableMapping[str, str] = os.environ,
+) -> str | None:
+    """Make ``AWS_API_KEY`` usable as the Bedrock bearer token.
+
+    botocore reads ``AWS_BEARER_TOKEN_BEDROCK`` from ``os.environ``. When only
+    ``AWS_API_KEY`` is set, this copies it there. Returns the *name* of the
+    credential source (``"AWS_BEARER_TOKEN_BEDROCK"``, ``"AWS_API_KEY"``,
+    ``"AWS_PROFILE"``) or ``None``. It never returns or logs a value.
+    """
+    if env.get("AWS_BEARER_TOKEN_BEDROCK"):
+        return "AWS_BEARER_TOKEN_BEDROCK"
+    if env.get("AWS_API_KEY"):
+        env["AWS_BEARER_TOKEN_BEDROCK"] = env["AWS_API_KEY"]
+        return "AWS_API_KEY"
+    if env.get("AWS_PROFILE"):
+        return "AWS_PROFILE"
+    return None
+
+
+def _build_bedrock_client(*, model: str, max_tokens: int) -> BaseChatModel:
+    """``ChatBedrockConverse`` with adaptive thinking at high effort.
+
+    No temperature is sent: Claude Sonnet 5.5 refuses a non-default value.
+    botocore makes one attempt (``total_max_attempts=1``), so Auto Ontology's
+    own retry loop is the only retry owner.
+    """
+    from botocore.config import Config
+    from langchain_aws import ChatBedrockConverse
+
+    from auto_ontology.utils.usage_log import usage_callbacks
+
+    normalize_bedrock_credentials()
+    return ChatBedrockConverse(
+        model_id=model.removeprefix(BEDROCK_PREFIX),
+        region_name=os.environ.get("AWS_DEFAULT_REGION") or "us-east-1",
+        max_tokens=max(max_tokens, BEDROCK_MIN_MAX_TOKENS),
+        additional_model_request_fields={
+            "thinking": {"type": "adaptive"},
+            "output_config": {"effort": "high"},
+        },
+        config=Config(
+            read_timeout=LLM_INVOKE_TIMEOUT_S,
+            retries={"total_max_attempts": 1},
+        ),
+        callbacks=usage_callbacks(),
+    )
+
+
 def _build_client(
     *,
     model: str,
@@ -221,10 +289,13 @@ def _build_client(
 ) -> BaseChatModel:
     """Build a chat client for the given model/endpoint.
 
-    OpenAI-family models (``openai/``, ``azure/``, ``aws/`` prefixes) go through
+    ``bedrock/<model id>`` goes through ``ChatBedrockConverse``. OpenAI-family
+    models (``openai/``, ``azure/``, ``aws/`` prefixes) go through
     ``ChatOpenAI``, which supports structured output. Everything else uses
     ``ChatNVIDIA``.
     """
+    if model.startswith(BEDROCK_PREFIX):
+        return _build_bedrock_client(model=model, max_tokens=max_tokens)
     if model.startswith(("openai/", "azure/", "aws/")):
         from langchain_openai import ChatOpenAI
 
@@ -267,11 +338,12 @@ def get_llm_client(
     model : str | None
         Override the default ``REASONING_MODEL`` env var for this client.
     """
-    if not _API_KEY:
+    model_name = model or _MODEL_NAME
+    if not _API_KEY and not model_name.startswith(BEDROCK_PREFIX):
         raise EnvironmentError("REASONING_API_KEY is not set")
 
     return _build_client(
-        model=model or _MODEL_NAME,
+        model=model_name,
         api_key=_API_KEY,
         base_url=_BASE_URL,
         temperature=temperature,
@@ -296,11 +368,12 @@ def get_non_reasoning_llm_client(
     model : str | None
         Override the default ``NON_REASONING_MODEL`` env var for this client.
     """
-    if not _NON_REASONING_API_KEY:
+    model_name = model or _NON_REASONING_MODEL_NAME
+    if not _NON_REASONING_API_KEY and not model_name.startswith(BEDROCK_PREFIX):
         raise EnvironmentError("NON_REASONING_API_KEY is not set")
 
     client = _build_client(
-        model=model or _NON_REASONING_MODEL_NAME,
+        model=model_name,
         api_key=_NON_REASONING_API_KEY,
         base_url=_NON_REASONING_BASE_URL,
         temperature=temperature,
