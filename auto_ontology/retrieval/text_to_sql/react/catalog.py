@@ -627,6 +627,9 @@ def _cap(
     names: dict[str, str] | None = None,
     also_found: list[str] | None = None,
     quiet: set[str] | None = None,
+    *,
+    limit: int | None = None,
+    unnamed_noun: str = "join or similar lines",
 ) -> tuple[str, dict[str, str]]:
     """Join *blocks* in order within the observation limit, dropping repeats.
 
@@ -644,8 +647,11 @@ def _cap(
     against the limit: blocks are dropped from the end to make room for it, and
     when it alone is longer than the limit it is cut to fit, so the result
     never exceeds the limit.
+
+    *limit* defaults to ``max_observation_chars()``; a caller that appends its
+    own line passes less. *unnamed_noun* names the skipped blocks without a name.
     """
-    limit = config.max_observation_chars()
+    limit = config.max_observation_chars() if limit is None else max(limit, 0)
     shorter = shorter or {}
     names = names or {}
     quiet = quiet or set()
@@ -676,11 +682,11 @@ def _cap(
                 continue
         out.append((shown, block))
         used += len(shown) + 2
-    while out and used + len(_missed_line(missed, unnamed)) > limit:
+    while out and used + len(_missed_line(missed, unnamed, unnamed_noun)) > limit:
         shown, block = out.pop()
         used -= len(shown) + 2
         miss(block)
-    note = _truncate_note(_missed_line(missed, unnamed), limit)
+    note = _truncate_note(_missed_line(missed, unnamed, unnamed_noun), limit)
     text = "\n\n".join([shown for shown, _ in out] + ([note] if note else []))
     return text, {block: shown for shown, block in out}
 
@@ -695,18 +701,18 @@ def _truncate_note(note: str, limit: int) -> str:
     return kept.rstrip() + "…"
 
 
-def _missed_line(missed: list[str], unnamed: int) -> str:
+def _missed_line(
+    missed: list[str], unnamed: int, noun: str = "join or similar lines"
+) -> str:
     """The last line of a result, naming what did not fit; empty if all did."""
     if missed:
         line = (
             "ALSO FOUND, not shown for space — retrieve one by name to see it: "
             + ", ".join(dict.fromkeys(missed))
         )
-        return line + (f"; and {unnamed} join or similar lines" if unnamed else "")
+        return line + (f"; and {unnamed} {noun}" if unnamed else "")
     if unnamed:
-        return (
-            f"… {unnamed} join or similar lines not shown; narrow the query to see them"
-        )
+        return f"… {unnamed} {noun} not shown; narrow the query to see them"
     return ""
 
 

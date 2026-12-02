@@ -21,6 +21,14 @@ searched (both are empty in Qlik mode).
 Every catalog row is translated through `QlikNames` before `render.py` writes
 it. A source table becomes one block for each of its stems, with that stem's
 own fields. An item with no Qlik form is dropped and counted in `dropped`.
+
+Designer decision 12 changes three things (recorded deviations):
+
+- an alias stem gets one compact `ALIAS` line when the original stem of its
+  table is in the result and the question does not name the alias. The line
+  is not a full block, so its stem does not enter `shown_in_full` or the token;
+- the `QLIK ATTRIBUTE` blocks come before the table blocks;
+- the `Known tables:` line counts against `max_observation_chars()`.
 """
 
 from __future__ import annotations
@@ -182,6 +190,26 @@ def _earlier_block(
     return render.earlier_block(stem, table.get("description"), shown)
 
 
+def _alias_line(
+    stem: str,
+    original: str,
+    views: list[FieldView],
+    key_fields: set[str],
+    matched_columns: set[str],
+) -> str:
+    """The compact line of an alias stem: its key fields and its matched fields."""
+    keys = [v.field for v in views if v.field in key_fields]
+    matched = [
+        v.field
+        for v in views
+        if str(v.column.get("name") or "").lower() in matched_columns
+        and v.field not in keys
+    ]
+    return render.alias_line(
+        stem, original, list(dict.fromkeys(keys)), list(dict.fromkeys(matched))
+    )
+
+
 def _qlik_attributes(
     database_name: str, query: str, names: QlikNames, dropped: dict[str, int]
 ) -> list[dict]:
@@ -292,8 +320,9 @@ def _result(
     pairs: list[list[str]],
 ) -> SearchResult:
     token = next_token(known, shown_in_full)
+    parts = [text, render.token_line(token)] if text else [render.token_line(token)]
     return SearchResult(
-        text=f"{text}\n\n{render.token_line(token)}",
+        text="\n\n".join(parts),
         known_tables=token,
         ignored_known_tables=list(known.ignored),
         shown_in_full=list(shown_in_full),
@@ -359,8 +388,10 @@ def qlik_search(
         if stem.lower() not in accepted
     ]
 
-    # The blocks, in `retrieve`'s order: new stems, associations, attributes,
-    # then the stems shown earlier.
+    # The table blocks. An alias stem of a table whose original stem is in the
+    # result gets one compact line, unless the question names it (decision 12).
+    key_fields = names.key_fields()
+    table_blocks: list[str] = []
     full_blocks: list[tuple[str, str]] = []
     short_blocks: dict[str, str] = {}
     block_names: dict[str, str] = {}
@@ -368,13 +399,34 @@ def qlik_search(
     for table in new_tables:
         tid = str(table["id"])
         columns = matched_lower.get(tid, set())
-        for stem, views in _stem_views(table, names, dropped):
+        views_by_stem = _stem_views(table, names, dropped)
+        earlier_of = {
+            stem: _earlier_block(table, stem, views, columns)
+            for stem, views in views_by_stem
+            if stem.lower() in accepted
+        }
+        original = next(
+            (s for s, _ in views_by_stem if names.role(s) == "original"), None
+        )
+        original_in_result = original is not None and (
+            original.lower() not in accepted or earlier_of.get(original) is not None
+        )
+        for stem, views in views_by_stem:
             if stem.lower() in accepted:
-                block = _earlier_block(table, stem, views, columns)
-                if block is not None:
-                    earlier_by_table.setdefault(tid, []).append(block)
+                if earlier_of[stem] is not None:
+                    earlier_by_table.setdefault(tid, []).append(earlier_of[stem])
+                continue
+            if (
+                stem != original
+                and original_in_result
+                and not names.names_stem(query, stem)
+            ):
+                line = _alias_line(stem, original, views, key_fields, columns)
+                table_blocks.append(line)
+                block_names[line] = stem
                 continue
             full = _full_block(table, stem, views, columns)
+            table_blocks.append(full)
             full_blocks.append((stem, full))
             short_blocks[full] = _short_block(table, stem, views, columns)
             block_names[full] = stem
@@ -387,12 +439,15 @@ def qlik_search(
                     earlier_by_table.setdefault(tid, []).append(block)
     earlier = [block for tid in table_ids for block in earlier_by_table.get(tid, [])]
 
-    named = [block for _, block in full_blocks]
-    named += _association_blocks(ctx, new_tables, names, dropped, pairs)
+    # The order of `retrieve`, except that the Qlik attributes come first
+    # (decision 12): attributes, new stems, associations, stems shown earlier.
+    named: list[str] = []
     for record in records:
         block = render.qlik_attribute_block(record)
         named.append(block)
         block_names[block] = render.qlik_attribute_header(record)
+    named += table_blocks
+    named += _association_blocks(ctx, new_tables, names, dropped, pairs)
     named += earlier
     if not named:
         return _result(
@@ -404,8 +459,18 @@ def qlik_search(
             pairs,
         )
 
+    # The token line counts against the cap: reserve the longest token this
+    # call can return, the known stems plus every full block.
+    longest = next_token(known, [stem for stem, _ in full_blocks])
+    reserve = len(render.token_line(longest)) + 2
     text, kept = rc._cap(
-        named, short_blocks, block_names, past_limit, quiet=set(earlier)
+        named,
+        short_blocks,
+        block_names,
+        past_limit,
+        quiet=set(earlier),
+        limit=config.max_observation_chars() - reserve,
+        unnamed_noun="association lines",
     )
     # Only a stem shown in full counts as shown: one the cap cut or shortened
     # must come back in full when a later search finds it again.

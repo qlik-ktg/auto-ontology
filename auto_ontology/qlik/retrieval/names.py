@@ -55,6 +55,7 @@ class QlikNames:
         attributes: dict[str, dict],
         stem_tables: dict[str, list[tuple[str, str]]],
         term_sources: dict[str, list[str]],
+        stem_roles: dict[str, str] | None = None,
     ) -> None:
         self._fm = field_map
         self.ontology_sha256 = ontology_sha256
@@ -64,6 +65,7 @@ class QlikNames:
         self._stem_tables = stem_tables
         self._term_sources = term_sources
         self._term_re = _term_regex(term_sources)
+        self._stem_roles = stem_roles or {}
 
     @classmethod
     def load(
@@ -95,7 +97,7 @@ class QlikNames:
             if isinstance(record, dict) and isinstance(record.get("id"), str):
                 attributes.setdefault(record["id"], record)
 
-        stem_tables, term_sources = _reverse_maps(field_map_path, naming)
+        stem_tables, term_sources, stem_roles = _reverse_maps(field_map_path, naming)
         return cls(
             field_map,
             hashlib.sha256(raw).hexdigest(),
@@ -103,6 +105,7 @@ class QlikNames:
             attributes,
             stem_tables,
             term_sources,
+            stem_roles,
         )
 
     def stems_for_table(self, schema: str | None, table: str) -> list[str]:
@@ -134,6 +137,24 @@ class QlikNames:
                     found.append(hit)
         return found
 
+    def role(self, stem: str) -> str | None:
+        """The field map's role of a Qlik table (`original`, `alias`, ...), or None."""
+        return self._stem_roles.get(stem.lower())
+
+    def key_fields(self) -> set[str]:
+        """The fields that `FieldMap.key_fields()` holds: the association keys."""
+        return set(self._fm.key_fields())
+
+    def names_stem(self, text: str, stem: str) -> bool:
+        """Whether *text* names *stem*, as a whole word and without case.
+
+        It matches as `source_terms` does, with or without `[ ]`.
+        """
+        if not stem:
+            return False
+        pattern = rf"(?<!\w){re.escape(stem)}(?!\w)"
+        return re.search(pattern, text, re.IGNORECASE) is not None
+
     def tables_for_stem(self, stem: str) -> list[tuple[str, str]]:
         """The source `(schema, table)` pairs of a Qlik table (none for a link)."""
         return list(self._stem_tables.get(stem.lower(), []))
@@ -161,8 +182,8 @@ class QlikNames:
 
 def _reverse_maps(
     field_map_path: Path, naming: str
-) -> tuple[dict[str, list[tuple[str, str]]], dict[str, list[str]]]:
-    """Qlik table to source tables, and Qlik name to source table/column names.
+) -> tuple[dict[str, list[tuple[str, str]]], dict[str, list[str]], dict[str, str]]:
+    """Qlik table to source tables, Qlik name to source names, and stem to role.
 
     `FieldMap.load` has already checked the file shape, so this walk reads it
     again only to index what `FieldMap` does not keep.
@@ -170,7 +191,9 @@ def _reverse_maps(
     doc = json.loads(Path(field_map_path).read_bytes())
     stem_tables: dict[str, list[tuple[str, str]]] = {}
     term_sources: dict[str, list[str]] = {}
+    stem_roles: dict[str, str] = {}
     for entry in doc["tables"]:
+        stem_roles.setdefault(entry["stem"].lower(), str(entry.get("role") or ""))
         if entry["source_table"] is None:
             continue  # a link table: no source table, no source column
         schema, name = _split(entry["source_table"], naming)
@@ -181,7 +204,7 @@ def _reverse_maps(
         for item in entry["fields"]:
             for column in item["source"]:
                 _add(term_sources, item["field"], column.lower())
-    return stem_tables, term_sources
+    return stem_tables, term_sources, stem_roles
 
 
 def _term_regex(term_sources: dict[str, list[str]]) -> re.Pattern[str] | None:

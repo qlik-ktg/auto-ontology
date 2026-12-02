@@ -212,3 +212,17 @@ def test_plain_naming_ignores_the_schema(tmp_path):
         SourceColumn("y", "customers", "customerid"),
     ) == [("orders", "customers", "CustomerID")]
     assert n.source_terms("[CustomerID] in orders") == ["customerid", "orders"]
+
+
+def test_roles_key_fields_and_named_stems(names):
+    assert names.role("sales__customers") == "original"
+    assert names.role("Sales__Customers_BillTo") == "alias"
+    assert names.role(LINK_STEM) == "link"
+    assert names.role("nope") is None
+    assert names.key_fields() == {"CustomerID", "BillToCustomerID"}
+    assert names.names_stem(
+        "rows of [SALES__CUSTOMERS_BILLTO]", "sales__customers_billto"
+    )
+    assert not names.names_stem("rows of sales__customers_billto", "sales__customers")
+    assert not names.names_stem("xsales__customers", "sales__customers")
+    assert not names.names_stem("anything", "")

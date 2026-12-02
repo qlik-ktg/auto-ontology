@@ -110,6 +110,17 @@ def short_table_block(
     return "\n".join(lines)
 
 
+def alias_line(stem: str, original: str, keys: list[str], matched: list[str]) -> str:
+    """One line for an alias stem whose original stem the result shows."""
+    line = f"ALIAS {stem} of {original}"
+    parts = []
+    if keys:
+        parts.append("keys " + ", ".join(f"[{k}]" for k in keys))
+    if matched:
+        parts.append("matched " + ", ".join(f"[{m}]" for m in matched))
+    return line + (": " + "; ".join(parts) if parts else "")
+
+
 def association_block(hops: list[list[tuple[str, str, str]]]) -> str:
     """A route: for each hop, one line per `(stem a, stem b, key field)`."""
     return "\n".join(

@@ -347,7 +347,9 @@ def test_result_holds_no_sql_names(names, fakes, monkeypatch):
         result = search.qlik_search(DB, "orders by customer", [], names)
         shortened |= "(shortened to fit)" in result.text
         cut |= "ALSO FOUND" in result.text
+        assert len(result.text) <= limit
         for out in (result.text, text):
+            assert "join or similar" not in out
             assert SQL_NAME.search(out) is None, out
             assert "SQL:" not in out
             assert "JOIN " not in out
@@ -387,7 +389,7 @@ def test_table_without_stem_is_dropped_and_counted(names, fakes):
 
 def test_alias_copy_renders_its_own_fields(names, fakes):
     fakes.term_hit(CUS)
-    result = search.qlik_search(DB, "customers", [], names)
+    result = search.qlik_search(DB, "customers and sales__customers_billto", [], names)
     got = blocks(result.text)
     assert "[CustomerID]" in got["sales__customers"]
     assert "[BillToCustomerID]" in got["sales__customers_billto"]
@@ -470,7 +472,7 @@ def test_name_search_receives_source_names_as_single_words(names, fakes):
 
 def test_reference_lines_follow_the_rendered_stem(names, fakes):
     fakes.column_hit(ORD, "total")
-    result = search.qlik_search(DB, "orders", [], names)
+    result = search.qlik_search(DB, "orders of [sales__orders_billto]", [], names)
     got = blocks(result.text)
     alias = got["sales__orders_billto"]
     assert "references [BillToCustomerID] in sales__customers_billto" in alias
@@ -517,19 +519,24 @@ def _block_len(text: str, stem: str) -> int:
 
 def test_cut_alias_stem_is_shown_in_full_in_the_next_call(names, fakes, monkeypatch):
     fakes.column_hit(CUS, "customername")
-    wide = search.qlik_search(DB, "customer names", [], names)
+    question = "customer names in sales__customers_billto"
+    wide = search.qlik_search(DB, question, [], names)
     missed = (
         "ALSO FOUND, not shown for space — retrieve one by name to see it: "
         "sales__customers_billto"
     )
-    set_limit(monkeypatch, _block_len(wide.text, "sales__customers") + 2 + len(missed))
-    first = search.qlik_search(DB, "customer names", [], names)
+    token = "Known tables: sales__customers, sales__customers_billto"
+    set_limit(
+        monkeypatch,
+        _block_len(wide.text, "sales__customers") + 2 + len(missed) + len(token) + 2,
+    )
+    first = search.qlik_search(DB, question, [], names)
     assert first.shown_in_full == ["sales__customers"]
     assert first.known_tables == ["sales__customers"]
     assert "sales__customers_billto" in first.text.split("\n\n")[-2]
 
     monkeypatch.delenv("TEXT_TO_SQL_REACT_MAX_OBSERVATION_CHARS")
-    second = search.qlik_search(DB, "customer names", first.known_tables, names)
+    second = search.qlik_search(DB, question, first.known_tables, names)
     got = blocks(second.text)
     assert "(shown earlier; matched columns only)" in got["sales__customers"]
     assert "(shown earlier" not in got["sales__customers_billto"]
@@ -544,22 +551,22 @@ def test_shortened_table_is_new_again_in_the_next_call(names, fakes, monkeypatch
     fakes.column_hit(OL, "quantity")
     fakes.join(OL, ORD, OL_ORD)
     wide = search.qlik_search(DB, "order quantity", [], names)
-    head = _block_len(wide.text, "sales__orders") + _block_len(
-        wide.text, "sales__orders_billto"
-    )
-    # Room for both order stems, the short order-line block and the last line,
-    # but not for the full order-line block.
+    alias = next(b for b in wide.text.split("\n\n") if b.startswith("ALIAS "))
+    token = "Known tables: sales__orders, sales__orderlines"
+    head = _block_len(wide.text, "sales__orders") + len(alias) + len(token) + 2
+    # Room for the order blocks, the short order-line block, the last line and
+    # the token line, but not for the full order-line block.
     set_limit(monkeypatch, head + 4 + 340)
     first = search.qlik_search(DB, "order quantity", [], names)
     assert "TABLE sales__orderlines" in first.text
     assert "(shortened to fit)" in blocks(first.text)["sales__orderlines"]
-    assert first.shown_in_full == ["sales__orders", "sales__orders_billto"]
+    assert first.shown_in_full == ["sales__orders"]
     assert sorted([OL, ORD]) in first.association_pairs
 
     second = search.qlik_search(DB, "order quantity", first.known_tables, names)
     assert sorted([OL, ORD]) in second.association_pairs
     assert "sales__orderlines" in blocks(second.text)
-    assert second.known_tables[:2] == ["sales__orders", "sales__orders_billto"]
+    assert second.known_tables[:1] == ["sales__orders"]
 
 
 def test_known_tables_are_not_shown_again_in_full(names, fakes):
@@ -602,3 +609,89 @@ def test_empty_result_mirrors_upstream(names, fakes):
     assert result.known_tables == ["sales__orders"]
     assert result.shown_in_full == []
     assert result.association_pairs == []
+
+
+def test_alias_stems_are_compact_when_the_original_is_shown(names, fakes):
+    fakes.column_hit(CUS, "customername")
+    result = search.qlik_search(DB, "customer names", [], names)
+    got = blocks(result.text)
+    assert "sales__customers" in got
+    assert "sales__customers_billto" not in got
+    lines = [
+        line
+        for line in result.text.split("\n")
+        if line.startswith("ALIAS sales__customers_billto ")
+    ]
+    assert len(lines) == 1
+    assert lines[0].startswith("ALIAS sales__customers_billto of sales__customers")
+    assert "[BillToCustomerID]" in lines[0]
+    assert "[sales__customers_billto_customername]" in lines[0]
+
+
+def test_named_alias_stem_renders_in_full(names, fakes):
+    fakes.term_hit(CUS)
+    result = search.qlik_search(DB, "rows of SALES__CUSTOMERS_BILLTO", [], names)
+    got = blocks(result.text)
+    assert "[BillToCustomerID]" in got["sales__customers_billto"]
+    assert "ALIAS sales__customers_billto" not in result.text
+    assert result.shown_in_full == ["sales__customers", "sales__customers_billto"]
+
+
+def test_alias_renders_in_full_without_its_original(names, fakes):
+    # The original stem is known and matched nothing, so it is not in the result.
+    fakes.term_hit(CUS)
+    result = search.qlik_search(DB, "customers", ["sales__customers"], names)
+    got = blocks(result.text)
+    assert "sales__customers" not in got
+    assert "[BillToCustomerID]" in got["sales__customers_billto"]
+    assert "ALIAS" not in result.text
+    assert result.known_tables == ["sales__customers", "sales__customers_billto"]
+
+
+def test_qlik_attributes_come_before_tables(names, fakes):
+    fakes.term_hit(CUS)
+    fakes.qlik_hits = [
+        {"id": "qa:1", "label": "QlikAttribute", "score": 0.1, "text": "quantity"}
+    ]
+    text = search.qlik_search(DB, "total quantity", [], names).text
+    assert text.startswith("QLIK ATTRIBUTE Total quantity")
+    assert text.index("QLIK ATTRIBUTE") < text.index("TABLE ")
+
+
+def test_text_with_token_line_stays_within_the_cap(names, fakes, monkeypatch):
+    fakes.column_hit(ORD, "total")
+    fakes.term_hit(CUS)
+    fakes.column_hit(OL, "quantity")
+    fakes.join(ORD, CUS, ORD_CUS)
+    fakes.join(OL, ORD, OL_ORD)
+    known = ["sales__customers_billto", "nope"]
+    for limit in range(200, 4000, 25):
+        set_limit(monkeypatch, limit)
+        result = search.qlik_search(DB, "orders by customer", known, names)
+        assert len(result.text) <= limit, limit
+        token = "Known tables: " + ", ".join(result.known_tables)
+        assert result.text.endswith(token)
+
+
+def test_compact_alias_is_not_in_the_token(names, fakes):
+    fakes.column_hit(CUS, "customername")
+    result = search.qlik_search(DB, "customer names", [], names)
+    assert "ALIAS sales__customers_billto of sales__customers" in result.text
+    assert result.shown_in_full == ["sales__customers"]
+    assert result.known_tables == ["sales__customers"]
+    assert result.text.endswith("Known tables: sales__customers")
+
+
+def test_cut_compact_alias_is_named_in_also_found(names, fakes, monkeypatch):
+    fakes.column_hit(CUS, "customername")
+    wide = search.qlik_search(DB, "customer names", [], names)
+    token = "Known tables: sales__customers"
+    missed = (
+        "ALSO FOUND, not shown for space — retrieve one by name to see it: "
+        "sales__customers_billto"
+    )
+    limit = _block_len(wide.text, "sales__customers") + 2 + len(missed) + 2
+    set_limit(monkeypatch, limit + len(token))
+    result = search.qlik_search(DB, "customer names", [], names)
+    assert "ALIAS " not in result.text
+    assert missed in result.text
