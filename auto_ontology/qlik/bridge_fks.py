@@ -61,18 +61,19 @@ def _label(col: SourceColumn) -> str:
 def _index(
     rows: list[dict[str, Any]],
 ) -> tuple[dict[tuple[str, str, str], dict[str, Any]], set[tuple[str, str, str]]]:
-    """Catalog rows by lower-case column key, and the keys of primary-key columns.
+    """Catalog rows by lower-case column key, and the keys of target columns.
 
-    `pk` is the table's list of column names, so a column is a primary-key column
-    when its name is in that list.
+    `pk` is the table's list of column names. A column is a target only when it
+    is its table's whole primary key, so `pk == [column]`. A column that is only
+    part of a composite key does not name one row, so it is never a target.
     """
     by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
     primary: set[tuple[str, str, str]] = set()
     for row in rows:
         key = _key(row)
         by_key.setdefault(key, row)
-        names = {str(name).lower() for name in (row.get("pk") or [])}
-        if key[2] in names:
+        names = [str(name).lower() for name in (row.get("pk") or [])]
+        if names == [key[2]]:
             primary.add(key)
     return by_key, primary
 
@@ -83,6 +84,13 @@ def resolve_bridge_fks(
     *,
     merge: Callable[[str, str], bool] = merge_semantic_fk,
 ) -> dict:
+    """Write SEMANTIC_FK edges and join defaults for one database.
+
+    Returns `written`, `unoriented`, `unresolved`, `join_defaults` and
+    `ambiguous_default`. Each `ambiguous_default` entry names its group as
+    `{"source_table": "<schema>.<table>", "target_attribute_id": ...}`, with the
+    table spelled as the catalog spells it.
+    """
     by_key, primary = _index(_catalog_rows(database_name))
 
     written = 0

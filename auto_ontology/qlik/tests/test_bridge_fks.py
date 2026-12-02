@@ -248,3 +248,47 @@ def test_no_llm_or_vector_search(fm, catalog, join_groups, monkeypatch):
         )
     report = resolve_bridge_fks("wwi", fm, merge=lambda c, a: True)
     assert report["written"] == 2 and report["join_defaults"] == 1
+
+
+def _two_table_catalog(pk_a, pk_b):
+    return [
+        {
+            "schema_name": "sales",
+            "table_id": f"tbl:{name}",
+            "table_name": name,
+            "pk": pk,
+            "column_id": f"col:{name}.{column}",
+            "column_name": column,
+        }
+        for name, pk in (("items", pk_a), ("link", pk_b))
+        for column in ("itemid", "groupid")
+    ]
+
+
+def test_composite_pk_member_is_a_source_not_a_target(tmp_path, monkeypatch):
+    tables = [
+        table("sales__items", [("itemid", "itemid")]),
+        table("sales__link", [("itemid", "itemid")]),
+    ]
+    fm = FieldMap.load(write_fm(tmp_path, tables=tables), "schema_prefixed")
+    rows = _two_table_catalog(["itemid"], ["itemid", "groupid"])
+    monkeypatch.setattr(bridge_fks, "_catalog_rows", lambda db: rows)
+    monkeypatch.setattr(bridge_fks, "find_column_attribute_by_column_id", _attribute_of)
+    merged = []
+    report = resolve_bridge_fks(
+        "wwi", fm, merge=lambda c, a: merged.append((c, a)) or True
+    )
+    assert merged == [("col:link.itemid", "attr:items.itemid")]
+    assert report["written"] == 1 and report["unoriented"] == []
+
+
+def test_field_with_only_composite_pk_members_is_unoriented(tmp_path, monkeypatch):
+    tables = [
+        table("sales__items", [("itemid", "itemid")]),
+        table("sales__link", [("itemid", "itemid")]),
+    ]
+    fm = FieldMap.load(write_fm(tmp_path, tables=tables), "schema_prefixed")
+    rows = _two_table_catalog(["itemid", "groupid"], ["itemid", "groupid"])
+    monkeypatch.setattr(bridge_fks, "_catalog_rows", lambda db: rows)
+    report = resolve_bridge_fks("wwi", fm, merge=boom)
+    assert report["unoriented"] == ["itemid"] and report["written"] == 0
