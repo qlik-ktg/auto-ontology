@@ -11,6 +11,9 @@ import sys
 from pathlib import Path
 
 from auto_ontology.qlik.attributes import apply_checks, embed_accepted
+from auto_ontology.qlik.export import ExportRefused, export_ontology
+from auto_ontology.qlik.guards import load_field_map
+from auto_ontology.qlik.settings import qlik_settings
 from auto_ontology.utils.embedding import get_embed_params
 from auto_ontology.vdb import get_semantic_vdb
 
@@ -43,6 +46,26 @@ def _apply_attributes(args: argparse.Namespace) -> int:
     return 0
 
 
+def _export(args: argparse.Namespace) -> int:
+    settings = qlik_settings()
+    if settings is None:
+        print("qlik_mode_off: set AOQ_QLIK_FIELD_MAP", file=sys.stderr)
+        return 2
+    try:
+        summary = export_ontology(
+            args.database_name,
+            load_field_map(settings),
+            args.qlik_attributes,
+            args.out,
+        )
+    except ExportRefused as refused:
+        print(f"refused: {refused}", file=sys.stderr)
+        return 1
+    print(json.dumps(summary, sort_keys=True))
+    vectors = summary["vectors"]
+    return 1 if not vectors["Term"] or not vectors["ColumnAttribute"] else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m auto_ontology.qlik")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -55,6 +78,14 @@ def main(argv: list[str] | None = None) -> int:
     apply.add_argument("--checks", required=True, type=Path)
     apply.add_argument("--out", required=True, type=Path)
     apply.set_defaults(handler=_apply_attributes)
+    export = commands.add_parser(
+        "export",
+        help="write the ontology with its Qlik overlay, and refuse an unsafe freeze",
+    )
+    export.add_argument("--database-name", required=True)
+    export.add_argument("--qlik-attributes", required=True, type=Path)
+    export.add_argument("--out", required=True, type=Path)
+    export.set_defaults(handler=_export)
     args = parser.parse_args(argv)
     return args.handler(args)
 
