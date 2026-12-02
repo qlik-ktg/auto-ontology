@@ -15,6 +15,7 @@ import os
 import time
 from uuid import uuid4
 
+import botocore.credentials
 import pytest
 from botocore.awsrequest import AWSResponse
 from botocore.exceptions import ReadTimeoutError
@@ -46,6 +47,8 @@ AWS_ENV_NAMES = (
     "AWS_SESSION_TOKEN",
     "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
     "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_CREDENTIAL_FILE",
+    "AWS_DEFAULT_PROFILE",
     "AWS_DEFAULT_REGION",
     "AOQ_USAGE_LOG",
 )
@@ -61,8 +64,11 @@ def _clean_aws_env(monkeypatch: pytest.MonkeyPatch, tmp_path_factory) -> None:
 
     Client construction runs before the ``before-send`` stub. So this also cuts
     every other way botocore finds credentials: the shared credentials and
-    config files (pointed at empty files), a credential process, the container
-    credential endpoints and instance metadata.
+    config files and the legacy ``BOTO_CONFIG`` (pointed at empty files), a
+    credential process, the container credential endpoints and instance
+    metadata. ``/etc/boto.cfg`` and ``~/.boto`` cannot be hidden with a
+    variable, so the botocore credential resolver is also replaced by an empty
+    one: only the bearer token from the environment can authenticate a test.
     """
     for name in AWS_ENV_NAMES:
         monkeypatch.delenv(name, raising=False)
@@ -70,10 +76,16 @@ def _clean_aws_env(monkeypatch: pytest.MonkeyPatch, tmp_path_factory) -> None:
     for name, file_name in (
         ("AWS_SHARED_CREDENTIALS_FILE", "credentials"),
         ("AWS_CONFIG_FILE", "config"),
+        ("BOTO_CONFIG", "boto"),
     ):
         (empty / file_name).write_text("")
         monkeypatch.setenv(name, str(empty / file_name))
     monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+    monkeypatch.setattr(
+        botocore.credentials,
+        "create_credential_resolver",
+        lambda *args, **kwargs: botocore.credentials.CredentialResolver([]),
+    )
     monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
 
 
@@ -284,6 +296,18 @@ def test_the_loop_does_not_retry_a_validation_error():
     assert not _is_retryable(
         RuntimeError("An error occurred (ValidationException) when calling")
     )
+
+
+def test_ambient_legacy_credentials_are_not_used(monkeypatch, tmp_path):
+    """A legacy boto config with credentials must not reach the client."""
+    legacy = tmp_path / "boto-with-credentials"
+    legacy.write_text(
+        "[Credentials]\n"
+        "aws_access_key_id = SENTINEL-legacy-id\n"
+        "aws_secret_access_key = SENTINEL-legacy-secret\n"
+    )
+    monkeypatch.setenv("BOTO_CONFIG", str(legacy))
+    assert _client().client._request_signer._credentials is None
 
 
 def test_aws_api_key_reaches_the_bearer_token_used_by_botocore(monkeypatch):
