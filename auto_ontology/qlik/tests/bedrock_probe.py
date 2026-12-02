@@ -22,8 +22,10 @@ Run it from the fork worktree, with the owner's AWS credentials in the shell:
 Before it imports any LLM module, it sets `PYTHON_DOTENV_DISABLED=1`, both model
 settings (`REASONING_MODEL` and `NON_REASONING_MODEL`) to `PROBE_MODEL`, and the
 600 s timeout (`LLM_INVOKE_TIMEOUT_S`). Those modules read the settings when they
-are imported. After the import, it checks the timeout and the 32,000-token floor
-for Bedrock (`BEDROCK_MIN_MAX_TOKENS`). It needs `AOQ_USAGE_LOG` to name a new or
+are imported. After the import, it raises the Bedrock floor
+(`llm_invoke.BEDROCK_MIN_MAX_TOKENS`) to 32,000, so that the build's measured
+floor cannot cut a measurement short. `_build_client` reads that module value
+when it builds a client. Then it checks both bounds. It needs `AOQ_USAGE_LOG` to name a new or
 empty file.
 
 After each call it reads the usage log and decides with `probe_status`. It stops
@@ -186,6 +188,7 @@ def main(argv: list[str] | None = None) -> int:
     from auto_ontology.utils import llm_invoke
     from auto_ontology.utils.usage_log import summarize_usage
 
+    llm_invoke.BEDROCK_MIN_MAX_TOKENS = PROBE_MAX_TOKENS
     if (
         llm_invoke.LLM_INVOKE_TIMEOUT_S != int(PROBE_TIMEOUT_S)
         or llm_invoke.BEDROCK_MIN_MAX_TOKENS != PROBE_MAX_TOKENS

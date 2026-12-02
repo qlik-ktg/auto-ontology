@@ -54,10 +54,11 @@ LLM_INVOKE_TIMEOUT_S = int(os.environ.get("LLM_INVOKE_TIMEOUT_S", "120"))
 BEDROCK_PREFIX = "bedrock/"
 # Floor for ``max_tokens`` on a Bedrock client. Adaptive thinking at high effort
 # spends output tokens before the answer, and a call that stops at ``max_tokens``
-# fails the build. Probe value. The Qlik build sets the measured value (plan 3,
-# Task 6 step 5): max(8192, 4 x the largest measured output), rounded up to a
-# multiple of 1,024.
-BEDROCK_MIN_MAX_TOKENS = 32000
+# fails the build. Measured value (plan 3, Task 6 step 5, 2026-12-02): the
+# largest of nine probe outputs was 1,108 tokens, and
+# max(8192, 4 x 1108), rounded up to a multiple of 1,024, is 8,192.
+# The probe (`auto_ontology/qlik/tests/bedrock_probe.py`) raises it to 32,000.
+BEDROCK_MIN_MAX_TOKENS = 8192
 
 # Concurrent LLM requests are unbounded here by default. A process-wide cap used
 # to live at this call site, defaulting to 6, to stop semantic compilation's
