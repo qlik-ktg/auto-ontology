@@ -272,6 +272,53 @@ def test_dependencies_keep_first_use_order_without_repeats():
     assert expression_dependencies("'it''s [a]' & [a]", {"a"}) == (["a"], [])
 
 
+def test_double_quoted_app_field_is_a_dependency():
+    fields = {"sales__orderlines_quantity", "outside_prompt"}
+    # R-16: a double-quoted region is a field name when it names an app field.
+    assert expression_dependencies('Sum("sales__orderlines_quantity")', fields) == (
+        ["sales__orderlines_quantity"],
+        [],
+    )
+    assert expression_dependencies(
+        'Sum("sales__orderlines_quantity") + Sum([sales__orderlines_quantity])',
+        fields,
+    ) == (["sales__orderlines_quantity"], [])
+    # A set-modifier search string is a literal, not a field.
+    assert expression_dependencies(
+        'Sum({<Year={"2016"}>} [sales__orderlines_quantity])', fields
+    ) == (["sales__orderlines_quantity"], [])
+
+
+def test_quoted_field_outside_the_prompt_is_dropped(fm, sink, fake_llm):
+    fake_llm.returns(
+        result(
+            proposal(
+                "Hidden",
+                'Sum([sales__orderlines_quantity]) + Sum("sales__invoices_cost")',
+            ),
+            proposal("Quoted", 'Sum("sales__orderlines_quantity")'),
+            proposal(
+                "Searched",
+                'Sum({<Year={"2016"}>} [sales__orderlines_quantity])',
+            ),
+        )
+    )
+    kept = propose_qlik_attributes(
+        ORDERLINES, COLUMNS, "sales", TERM, database_name="wwi", fmap=fm, sink=sink
+    )
+    lines = {line["name"]: line for line in sink.lines()}
+    assert lines["Hidden"]["dropped"] == "unknown_field"
+    assert lines["Hidden"]["fields"] == [
+        "sales__orderlines_quantity",
+        "sales__invoices_cost",
+    ]
+    assert lines["Quoted"]["dropped"] is None
+    assert lines["Quoted"]["fields"] == ["sales__orderlines_quantity"]
+    assert lines["Searched"]["dropped"] is None
+    assert lines["Searched"]["fields"] == ["sales__orderlines_quantity"]
+    assert kept == ["Quoted", "Searched"]
+
+
 def test_bare_field_is_dropped(fm, sink, fake_llm):
     fake_llm.returns(
         result(
@@ -398,6 +445,23 @@ def test_check_for_another_expression_is_rejected():
         [c], {c["id"]: {**ok(), "expression_sha256": sha256_text("Sum([b])")}}
     )
     assert accepted == [] and rejected[0]["reason"] == "expression_mismatch"
+
+
+def test_changed_expression_with_the_old_digest_is_rejected():
+    c = real_candidate("Revenue", "Sum([a])")
+    check = ok_for(c)
+    # The expression text changed, but both stored digests still match.
+    tampered = {**c, "expression": "Sum([b])"}
+    accepted, rejected = apply_checks([tampered], {c["id"]: check})
+    assert accepted == [] and rejected[0]["reason"] == "expression_mismatch"
+    # The candidate's own digest differs from its text, and the check follows it.
+    stale = {**c, "expression": "Sum([b])", "expression_sha256": sha256_text("x")}
+    check = {**ok(), "expression_sha256": sha256_text("x")}
+    accepted, rejected = apply_checks([stale], {c["id"]: check})
+    assert accepted == [] and rejected[0]["reason"] == "expression_mismatch"
+    # An unchanged candidate with a matching check is still accepted.
+    accepted, rejected = apply_checks([c], {c["id"]: ok_for(c)})
+    assert accepted == [c] and rejected == []
 
 
 def test_dropped_error_and_dangerous_reasons():

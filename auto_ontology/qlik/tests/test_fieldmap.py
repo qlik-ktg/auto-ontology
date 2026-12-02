@@ -203,3 +203,27 @@ def test_schema_prefixed_lookups_still_use_the_schema(fm):
         "customers",
         "x",
     )
+
+
+def _null_table(stem, role, fields):
+    """A bridge link, domain or member-link table: `source_table` is null."""
+    return {**table(stem, fields, role=role), "source_table": None}
+
+
+@pytest.mark.parametrize(
+    "naming, orders", [("plain", "orders"), ("schema_prefixed", "sales__orders")]
+)
+def test_tables_without_a_source_table_keep_fields_only(tmp_path, naming, orders):
+    tables = [
+        table(orders, [("customerid", "customerid"), ("ordername", "name")]),
+        _null_table("link__a_b", "link", [("link_key", "customerid")]),
+        _null_table("domain__colour", "domain", [("colour", [])]),
+    ]
+    fm = FieldMap.load(write_fm(tmp_path, tables=tables), naming)
+    assert {"customerid", "ordername", "link_key", "colour"} == fm.all_fields()
+    schema = "main" if naming == "plain" else "sales"
+    col = SourceColumn(schema, "orders", "customerid")
+    # The null-source tables add no source column, no ref and no key field.
+    assert [r.field for r in fm.refs(col)] == ["customerid"]
+    assert fm.derived_refs(col) == []
+    assert fm.key_fields() == {}

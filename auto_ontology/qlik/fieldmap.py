@@ -6,6 +6,10 @@
 A *value field* has `derived` false and exactly one source column. It holds that
 column's own values, so only value fields may appear in Qlik expressions. Every
 other field (a composite or generated key) keeps provenance only.
+
+A table whose `source_table` is null (a link, domain or member-link table)
+contributes its field names to `all_fields()` and nothing else: it has no source
+column, so it adds no ref, no stem and no key-field source.
 """
 
 from __future__ import annotations
@@ -101,6 +105,12 @@ class FieldMap:
             for table in tables:
                 stem, role = table["stem"], table["role"]
                 source_table = table["source_table"]
+                if source_table is None:
+                    # A link, domain or member-link table has no source table.
+                    # Its fields exist in the app, but map to no source column.
+                    for item in table["fields"]:
+                        all_fields.add(item["field"])
+                    continue
                 first = spellings.setdefault(source_table.lower(), source_table)
                 if first != source_table:
                     raise FieldMapError(

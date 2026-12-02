@@ -213,8 +213,11 @@ def expression_dependencies(
 
     The function reads the expression once, left to right, as tokens: a string
     literal (skipped whole), a bracketed name, an identifier, or any other
-    character. A bracketed name goes to `bracketed`. An identifier that is an
-    app field goes to `bare`. Both lists keep the order of first use, without
+    character. A bracketed name goes to `bracketed`. A double-quoted region whose
+    text is an app field also goes to `bracketed`, because Qlik reads it as a
+    field reference; any other double-quoted region (for example the search
+    string in `{<Year={"2016"}>}`) is a literal. An identifier that is an app
+    field goes to `bare`. Both lists keep the order of first use, without
     repeats.
 
     Raises `UnsupportedSyntax` for a double-quoted region that starts with `=`
@@ -233,6 +236,8 @@ def expression_dependencies(
                 raise UnsupportedSyntax("expression search")
             if "$(" in body:
                 raise UnsupportedSyntax("dollar-sign expansion")
+            if char == '"' and body in app_fields and body not in bracketed:
+                bracketed.append(body)
             i = end + 1
         elif char == "[":
             end = _closing(expression, i, "]")
@@ -446,7 +451,12 @@ def _reject_reason(
         return str(candidate["dropped"])
     if check is None:
         return "unchecked"
-    if check.get("expression_sha256") != candidate.get("expression_sha256"):
+    # Hash the text again: two stored digests can agree while the text changed.
+    digest = sha256_text(str(candidate.get("expression", "")))
+    if (
+        candidate.get("expression_sha256") != digest
+        or check.get("expression_sha256") != digest
+    ):
         return "expression_mismatch"
     if check.get("error"):
         return "error"
@@ -465,7 +475,8 @@ def apply_checks(
     """Split the candidates into `(accepted, rejected)` by their Engine checks.
 
     A candidate is accepted when it was not dropped, its check exists, the check
-    covers the same expression text, and the check is `ok` with no error, bad
+    covers the same expression text (the function hashes the candidate's text
+    again, so a changed text with an old digest fails), and the check is `ok` with no error, bad
     field or dangerous field. A rejected candidate carries a `reason`.
     """
     accepted: list[dict[str, Any]] = []
