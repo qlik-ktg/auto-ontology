@@ -149,3 +149,17 @@ def test_malformed_file_is_refused(tmp_path):
     path.write_text('{"version": 1, "tables": [{"stem": "x"}]}')
     with pytest.raises(FieldMapError, match="shape"):
         FieldMap.load(path, "plain")
+
+
+def test_source_column_compares_in_lower_case():
+    mixed = SourceColumn("Sales", "Customers", "CustomerName")
+    lower = SourceColumn("sales", "customers", "customername")
+    assert mixed == lower
+    assert hash(mixed) == hash(lower)
+    assert len({mixed, lower}) == 1
+    assert (mixed.schema, mixed.table, mixed.column) == (
+        "sales",
+        "customers",
+        "customername",
+    )
+    assert {lower: 1}[mixed] == 1

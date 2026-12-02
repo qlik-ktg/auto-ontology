@@ -26,6 +26,10 @@ class SourceColumn:
     table: str
     column: str
 
+    def __post_init__(self) -> None:
+        for name in ("schema", "table", "column"):
+            object.__setattr__(self, name, getattr(self, name).lower())
+
     def _key(self) -> tuple[str, str, str]:
         return (self.schema.lower(), self.table.lower(), self.column.lower())
 
@@ -58,7 +62,7 @@ class FieldMap:
     def __init__(
         self,
         sha256: str,
-        stems: dict[tuple[str, str], list[tuple[str, str]]],
+        stems: dict[tuple[str, str], list[str]],
         values: dict[SourceColumn, list[QlikRef]],
         derived: dict[SourceColumn, list[QlikRef]],
         key_fields: dict[str, list[SourceColumn]],
