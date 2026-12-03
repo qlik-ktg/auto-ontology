@@ -41,6 +41,50 @@ def _reference_text(references: list[tuple[str, str]]) -> list[str]:
     return [f"references [{key}] in {stem}" for key, stem in references]
 
 
+#: The display formats of the apps the bridge builds. Read on the golden app with
+#: the Engine on 2026-12-03: `Date()` and `Timestamp()` of 2016-05-31 15:57:19 give
+#: "5/31/2016" and "5/31/2016 3:57:19 PM".
+QLIK_DATE_FORMAT = "M/D/YYYY"
+QLIK_TIMESTAMP_FORMAT = "M/D/YYYY h:mm:ss TT"
+#: The app holds a source boolean as the integer 1 or 0, while Qlik's True() is -1.
+_BOOLEAN_NOTE = "1 = true, 0 = false; True() is -1"
+_INTEGER_TYPES = {"smallint", "integer", "bigint"}
+
+
+def _data_type(column: dict) -> str:
+    return str(column.get("data_type") or "").lower()
+
+
+def _qlik_value(data_type: str, value):
+    """A sample value in the form the app holds it."""
+    if data_type == "boolean" and isinstance(value, bool):
+        return int(value)
+    if data_type in _INTEGER_TYPES and isinstance(value, float) and value.is_integer():
+        return int(value)
+    return value
+
+
+def _qlik_samples(column: dict) -> str:
+    values = column.get("sample_values")
+    data_type = _data_type(column)
+    if isinstance(values, (list, tuple)):
+        values = [_qlik_value(data_type, v) for v in values]
+    samples = rc._sample_values(values)
+    if samples and data_type == "boolean":
+        samples += f" ({_BOOLEAN_NOTE})"
+    return samples
+
+
+def _qlik_format(column: dict) -> str | None:
+    """The format the app shows: its own for a date or a timestamp, else the catalog's."""
+    data_type = _data_type(column)
+    if data_type == "date":
+        return f"{QLIK_DATE_FORMAT} (Qlik date)"
+    if data_type.startswith("timestamp"):
+        return f"{QLIK_TIMESTAMP_FORMAT} (Qlik timestamp)"
+    return column.get("format") or None
+
+
 def field_line(view: FieldView, matched: bool = False) -> str:
     """One field, as `_column_line` writes one column, without the SQL type."""
     parts = [f"  [{view.field}]"]
@@ -50,10 +94,10 @@ def field_line(view: FieldView, matched: bool = False) -> str:
     details = []
     if column.get("description"):
         details.append(rc._clip(column["description"], rc._MAX_DESCRIPTION_CHARS))
-    if samples := rc._sample_values(column.get("sample_values")):
+    if samples := _qlik_samples(column):
         details.append(f"values: {samples}")
-    if column.get("format"):
-        details.append(f"format: {column['format']}")
+    if fmt := _qlik_format(column):
+        details.append(f"format: {fmt}")
     details += _reference_text(view.references)
     if details:
         parts.append(" — " + "; ".join(details))
