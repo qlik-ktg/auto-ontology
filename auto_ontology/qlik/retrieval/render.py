@@ -13,6 +13,7 @@ names that `search.py` has already translated; they never see a source name.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 
 from auto_ontology.retrieval.text_to_sql.react import catalog as rc
 
@@ -43,23 +44,65 @@ def _reference_text(references: list[tuple[str, str]]) -> list[str]:
 
 #: The display formats of the apps the bridge builds. Read on the golden app with
 #: the Engine on 2026-12-03: `Date()` and `Timestamp()` of 2016-05-31 15:57:19 give
-#: "5/31/2016" and "5/31/2016 3:57:19 PM".
+#: "5/31/2016" and "5/31/2016 3:57:19 PM". The bridge's load script sets no
+#: `DateFormat` or `TimestampFormat`, so these are the Engine's default locale; read
+#: them from the app again if the bridge ever sets them. A timestamp with a time zone
+#: was not measured, so it keeps its catalog form.
 QLIK_DATE_FORMAT = "M/D/YYYY"
 QLIK_TIMESTAMP_FORMAT = "M/D/YYYY h:mm:ss TT"
 #: The app holds a source boolean as the integer 1 or 0, while Qlik's True() is -1.
 _BOOLEAN_NOTE = "1 = true, 0 = false; True() is -1"
-_INTEGER_TYPES = {"smallint", "integer", "bigint"}
+_BOOLEAN_TEXT = {"true": 1, "t": 1, "1": 1, "false": 0, "f": 0, "0": 0}
+_TIMESTAMP_TYPES = {"timestamp", "timestamp without time zone"}
+
+
+class _Shown(str):
+    """A value the app displays as text without quotes (a date or a timestamp)."""
+
+    def __repr__(self) -> str:
+        return str(self)
 
 
 def _data_type(column: dict) -> str:
     return str(column.get("data_type") or "").lower()
 
 
+def _qlik_date(value) -> str | None:
+    try:
+        day = datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    return f"{day.month}/{day.day}/{day.year}"
+
+
+def _qlik_timestamp(value) -> str | None:
+    try:
+        moment = datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    if moment.tzinfo is not None:
+        return None
+    hour = moment.hour % 12 or 12
+    half = "AM" if moment.hour < 12 else "PM"
+    return (
+        f"{moment.month}/{moment.day}/{moment.year} "
+        f"{hour}:{moment.minute:02d}:{moment.second:02d} {half}"
+    )
+
+
 def _qlik_value(data_type: str, value):
-    """A sample value in the form the app holds it."""
-    if data_type == "boolean" and isinstance(value, bool):
-        return int(value)
-    if data_type in _INTEGER_TYPES and isinstance(value, float) and value.is_integer():
+    """A sample value in the form the app holds it; a value it cannot read stays as it is."""
+    if data_type == "boolean":
+        if isinstance(value, bool):
+            return int(value)
+        if isinstance(value, str) and value.strip().lower() in _BOOLEAN_TEXT:
+            return _BOOLEAN_TEXT[value.strip().lower()]
+        return value
+    if data_type == "date" and (shown := _qlik_date(value)):
+        return _Shown(shown)
+    if data_type in _TIMESTAMP_TYPES and (shown := _qlik_timestamp(value)):
+        return _Shown(shown)
+    if isinstance(value, float) and value.is_integer():
         return int(value)
     return value
 
@@ -68,7 +111,7 @@ def _qlik_samples(column: dict) -> str:
     values = column.get("sample_values")
     data_type = _data_type(column)
     if isinstance(values, (list, tuple)):
-        values = [_qlik_value(data_type, v) for v in values]
+        values = [_qlik_value(data_type, v) for v in values if v is not None]
     samples = rc._sample_values(values)
     if samples and data_type == "boolean":
         samples += f" ({_BOOLEAN_NOTE})"
@@ -80,7 +123,7 @@ def _qlik_format(column: dict) -> str | None:
     data_type = _data_type(column)
     if data_type == "date":
         return f"{QLIK_DATE_FORMAT} (Qlik date)"
-    if data_type.startswith("timestamp"):
+    if data_type in _TIMESTAMP_TYPES:
         return f"{QLIK_TIMESTAMP_FORMAT} (Qlik timestamp)"
     return column.get("format") or None
 
