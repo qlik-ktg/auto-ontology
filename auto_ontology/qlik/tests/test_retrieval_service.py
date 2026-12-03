@@ -78,6 +78,10 @@ class FakeSearch:
             shown_in_full=["sales__orders"],
             dropped={"table_without_stem": 1},
             association_pairs=[["sales__orders", "sales__customers"]],
+            rendered_items=[
+                {"item_id": "qa:1", "kind": "qlik_attribute"},
+                {"item_id": "term:orders", "kind": "term"},
+            ],
         )
         self.raises = raises
         self.pause = pause
@@ -320,9 +324,34 @@ def test_call_log_records_one_line_per_call_without_the_question_text(
         "shown_in_full",
         "dropped",
         "association_pairs",
+        "rendered_items",
         "status",
         "duration_s",
     }
+
+
+def test_call_log_has_rendered_items(tmp_path, names, call_log):
+    search = FakeSearch()
+    client = make_client(tmp_path, names, call_log, search)
+    assert client.post("/v1/search", json=body()).status_code == 200
+    assert client.post("/v1/search", json=body(app_id="nope")).status_code == 404
+    assert client.post("/v1/search", json={"appId": GOLDEN}).status_code == 422
+    ok, unknown, bad = log_lines(call_log)
+    assert ok["rendered_items"] == search.result.rendered_items
+    assert ok["rendered_items"] == [
+        {"item_id": "qa:1", "kind": "qlik_attribute"},
+        {"item_id": "term:orders", "kind": "term"},
+    ]
+    assert unknown["rendered_items"] == []
+    assert bad["rendered_items"] == []
+
+
+def test_failed_search_logs_no_rendered_items(tmp_path, names, call_log):
+    client = make_client(
+        tmp_path, names, call_log, FakeSearch(raises=RuntimeError("boom"))
+    )
+    assert client.post("/v1/search", json=body()).status_code == 500
+    assert log_lines(call_log)[0]["rendered_items"] == []
 
 
 def test_calls_are_serialized(tmp_path, names, call_log):

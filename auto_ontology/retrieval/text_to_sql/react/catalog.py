@@ -272,12 +272,16 @@ def _hit_table_ids(hit: dict) -> list[str]:
 
 
 def _resolve_tables(
-    ctx: ToolContext, hits: list[dict]
+    ctx: ToolContext, hits: list[dict], origins: list[dict] | None = None
 ) -> tuple[list[str], dict[str, set[str]]]:
     """Tables the hits live on, in hit order, plus which columns each matched.
 
     A term stands for the tables it represents, not the ones that merely
     reference it, and an attribute for the column that owns it.
+
+    When *origins* is a list, each Term or ColumnAttribute hit adds one entry
+    ``{"label", "id", "table_ids", "column"}`` to it, in hit order: the tables
+    the hit stands for and, for a ColumnAttribute, the column that owns it.
     """
     attr_ids = [str(h["id"]) for h in hits if h.get("label") == LABEL_COLUMN_ATTRIBUTE]
     attr_contexts = (
@@ -316,6 +320,13 @@ def _resolve_tables(
             if label == Labels.COLUMN and ids and hit.get("name"):
                 matched.setdefault(ids[0], set()).add(str(hit["name"]))
         table_ids += [tid for tid in ids if tid not in table_ids]
+        if origins is not None and label in (LABEL_TERM, LABEL_COLUMN_ATTRIBUTE):
+            column = None
+            if label == LABEL_COLUMN_ATTRIBUTE:
+                column = (attr_contexts.get(hit_id) or {}).get("col_name")
+            origins.append(
+                {"label": label, "id": hit_id, "table_ids": ids, "column": column}
+            )
     return table_ids, matched
 
 

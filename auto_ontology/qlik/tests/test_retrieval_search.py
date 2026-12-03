@@ -720,3 +720,123 @@ def test_cut_compact_alias_is_named_in_also_found(names, fakes, monkeypatch):
     result = search.qlik_search(DB, "customer names", [], names)
     assert "ALIAS " not in result.text
     assert missed in result.text
+
+
+def item(kind: str, item_id: str) -> dict:
+    return {"item_id": item_id, "kind": kind}
+
+
+def test_rendered_items_lists_each_rendered_item_once(names, fakes):
+    fakes.column_hit(ORD, "total")
+    fakes.term_hit(CUS)
+    fakes.column_hit(OL, "quantity")
+    fakes.qlik_hits = [
+        {"id": "qa:1", "label": "QlikAttribute", "score": 0.1, "text": "quantity"}
+    ]
+    fakes.join(ORD, CUS, ORD_CUS)
+    fakes.join(OL, ORD, OL_ORD)
+    result = search.qlik_search(DB, "orders by customer", [], names)
+    assert "QLIK ATTRIBUTE Total quantity" in result.text
+    assert {"sales__orders", "sales__customers", "sales__orderlines"} <= set(
+        blocks(result.text)
+    )
+    # Render order: the Qlik attribute, then the items of each table block.
+    assert result.rendered_items == [
+        item("qlik_attribute", "qa:1"),
+        item("column_attribute", f"ca:{ORD}.total"),
+        item("term", f"term:{CUS}"),
+        item("column_attribute", f"ca:{OL}.quantity"),
+    ]
+
+
+def test_rendered_item_of_an_alias_line_and_a_term_with_two_hits_counts_once(
+    names, fakes
+):
+    fakes.column_hit(CUS, "customername")
+    fakes.term_hit(CUS)
+    fakes.term_hit(CUS)  # the same Term found twice is one hit
+    result = search.qlik_search(DB, "customer names", [], names)
+    assert "ALIAS sales__customers_billto" in result.text
+    assert result.rendered_items == [
+        item("column_attribute", f"ca:{CUS}.customername"),
+        item("term", f"term:{CUS}"),
+    ]
+
+
+def test_item_without_a_qlik_field_is_not_rendered(names, fakes):
+    fakes.catalog[CUS]["columns"].append(col(CUS, "secretcode", "text", "Hidden."))
+    fakes.column_hit(CUS, "secretcode")
+    fakes.column_hit(CUS, "customername")
+    result = search.qlik_search(DB, "customers", [], names)
+    assert "secretcode" not in result.text
+    assert result.rendered_items == [item("column_attribute", f"ca:{CUS}.customername")]
+
+
+def test_item_of_a_dropped_table_is_not_rendered(names, fakes):
+    fakes.catalog["t-x"] = {
+        **fakes.catalog[CUS],
+        "id": "t-x",
+        "name": "unmapped",
+        "columns": [col("t-x", "a")],
+    }
+    fakes.term_hit("t-x")
+    fakes.column_hit("t-x", "a")
+    result = search.qlik_search(DB, "something", [], names)
+    assert result.dropped["table_without_stem"] == 1
+    assert result.rendered_items == []
+
+
+def test_item_of_a_known_table_renders_only_through_its_earlier_block(names, fakes):
+    fakes.term_hit(CUS)
+    fakes.column_hit(ORD, "total")
+    fakes.term_hit(ORD)
+    known = [
+        "sales__customers",
+        "sales__customers_billto",
+        "sales__orders",
+        "sales__orders_billto",
+    ]
+    result = search.qlik_search(DB, "orders and customers", known, names)
+    got = blocks(result.text)
+    assert "(shown earlier; matched columns only)" in got["sales__orders"]
+    assert "sales__customers" not in got
+    assert "ALIAS" not in result.text
+    # The known customers table has no block in this call, so its Term is not
+    # rendered. The orders table has an earlier block, which shows its matched column.
+    assert result.rendered_items == [
+        item("column_attribute", f"ca:{ORD}.total"),
+        item("term", f"term:{ORD}"),
+    ]
+
+
+def test_cut_item_is_not_rendered(names, fakes, monkeypatch):
+    fakes.term_hit(CUS)
+    fakes.column_hit(SI, "stockitemname")
+    stock_item = item("column_attribute", f"ca:{SI}.stockitemname")
+    customers = item("term", f"term:{CUS}")
+    wide = search.qlik_search(DB, "customers and stock", [], names)
+    assert wide.rendered_items == [customers, stock_item]
+    seen = set()
+    for limit in range(150, len(wide.text) + 100, 5):
+        set_limit(monkeypatch, limit)
+        result = search.qlik_search(DB, "customers and stock", [], names)
+        got = blocks(result.text)
+        also_found = [
+            x for x in result.text.split("\n\n") if x.startswith("ALSO FOUND")
+        ]
+        in_text = "warehouse__stockitems" in got
+        shortened = in_text and "(shortened to fit)" in got["warehouse__stockitems"]
+        assert (stock_item in result.rendered_items) == in_text, limit
+        assert (customers in result.rendered_items) == ("sales__customers" in got)
+        if not in_text and also_found and "warehouse__stockitems" in also_found[0]:
+            seen.add("cut")
+        seen.add("short" if shortened else "full" if in_text else "none")
+        assert len(result.rendered_items) == len(
+            {i["item_id"] for i in result.rendered_items}
+        )
+    assert {"cut", "short", "full"} <= seen
+
+
+def test_empty_result_renders_no_item(names, fakes):
+    assert search.qlik_search(DB, "nothing here", [], names).rendered_items == []
+    assert search.qlik_search(DB, "  ", [], names).rendered_items == []

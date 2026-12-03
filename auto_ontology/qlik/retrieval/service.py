@@ -304,6 +304,7 @@ def create_app(
                 shown_in_full=result.shown_in_full if result else [],
                 dropped=result.dropped if result else {},
                 association_pairs=result.association_pairs if result else [],
+                rendered_items=result.rendered_items if result else [],
                 status=status,
                 duration_s=round(time.perf_counter() - started, 4),
             )

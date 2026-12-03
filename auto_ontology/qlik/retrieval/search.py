@@ -55,6 +55,7 @@ from auto_ontology.retrieval.data_access.semantic_search import search_semantic_
 from auto_ontology.retrieval.text_to_sql.react import catalog as rc
 from auto_ontology.retrieval.text_to_sql.react import config
 from auto_ontology.retrieval.text_to_sql.react.context import ToolContext
+from auto_ontology.semantic.constants import LABEL_TERM
 from auto_ontology.utils.retriever import get_semantic_objects_retriever
 
 #: Hits of the `QlikAttribute` search: the count of `SqlAttribute`, which it replaces.
@@ -81,6 +82,10 @@ class SearchResult:
     shown_in_full: list[str]
     dropped: dict[str, int]
     association_pairs: list[list[str]] = field(default_factory=list)
+    #: The ontology items whose text is in `text`, in render order, each once:
+    #: `{"item_id": <the item's id>, "kind": "term" | "column_attribute" |
+    #: "qlik_attribute"}`. See `_rendered_items`.
+    rendered_items: list[dict] = field(default_factory=list)
 
 
 def _fk_target(semantic_fk: object) -> SourceColumn | None:
@@ -142,16 +147,31 @@ def _matched_fields(views: list[FieldView], matched_columns: set[str]) -> set[st
     }
 
 
-def _full_block(
-    table: dict, stem: str, views: list[FieldView], matched_columns: set[str]
-) -> str:
+def _matched_views(
+    views: list[FieldView], matched_columns: set[str]
+) -> list[FieldView]:
+    return [
+        v for v in views if str(v.column.get("name") or "").lower() in matched_columns
+    ]
+
+
+def _full_views(
+    table: dict, views: list[FieldView], matched_columns: set[str]
+) -> tuple[list[FieldView], int]:
+    """The fields of one stem that its full block shows, and how many it hides."""
     # `_shown_columns` picks the source columns to show; it sees this stem's only.
     chosen, hidden = rc._shown_columns(
         {"columns": [v.column for v in views], "pk": table.get("pk") or []},
         matched_columns,
     )
     by_column = {id(v.column): v for v in views}
-    shown = [by_column[id(c)] for c in chosen]
+    return [by_column[id(c)] for c in chosen], hidden
+
+
+def _full_block(
+    table: dict, stem: str, views: list[FieldView], matched_columns: set[str]
+) -> str:
+    shown, hidden = _full_views(table, views, matched_columns)
     return render.table_block(
         stem,
         table.get("description"),
@@ -161,17 +181,24 @@ def _full_block(
     )
 
 
-def _short_block(
-    table: dict, stem: str, views: list[FieldView], matched_columns: set[str]
-) -> str:
+def _short_views(
+    table: dict, views: list[FieldView], matched_columns: set[str]
+) -> list[FieldView]:
+    """The fields of one stem that its short block keeps."""
     keys = {str(k) for k in table.get("pk") or []}
-    kept = [
+    return [
         v
         for v in views
         if str(v.column.get("name") or "").lower() in matched_columns
         or str(v.column.get("name")) in keys
         or v.column.get("semantic_fk")
     ]
+
+
+def _short_block(
+    table: dict, stem: str, views: list[FieldView], matched_columns: set[str]
+) -> str:
+    kept = _short_views(table, views, matched_columns)
     return render.short_table_block(
         stem,
         table.get("description"),
@@ -185,9 +212,7 @@ def _earlier_block(
     table: dict, stem: str, views: list[FieldView], matched_columns: set[str]
 ) -> str | None:
     """A known stem, with the fields the search matched; None when it matched none."""
-    shown = [
-        v for v in views if str(v.column.get("name") or "").lower() in matched_columns
-    ]
+    shown = _matched_views(views, matched_columns)
     if not shown:
         return None
     return render.earlier_block(stem, table.get("description"), shown)
@@ -211,6 +236,88 @@ def _alias_line(
     return render.alias_line(
         stem, original, list(dict.fromkeys(keys)), list(dict.fromkeys(matched))
     )
+
+
+def _column_names(views: list[FieldView]) -> frozenset[str]:
+    """The lower-case source column names of *views*."""
+    return frozenset(str(v.column.get("name") or "").lower() for v in views)
+
+
+def _alias_columns(
+    views: list[FieldView], key_fields: set[str], matched_columns: set[str]
+) -> frozenset[str]:
+    """The source columns that `_alias_line` shows: its key and matched fields."""
+    return _column_names(
+        [
+            v
+            for v in views
+            if v.field in key_fields
+            or str(v.column.get("name") or "").lower() in matched_columns
+        ]
+    )
+
+
+@dataclass(frozen=True)
+class _Shown:
+    """What a table block shows: its table and the source columns it names.
+
+    `short_columns` is None when the block has no shorter form.
+    """
+
+    table_id: str
+    columns: frozenset[str]
+    short_columns: frozenset[str] | None = None
+
+
+def _rendered_items(
+    blocks: list[str],
+    kept: dict[str, str],
+    qlik_attributes: dict[str, dict],
+    shown: dict[str, _Shown],
+    origins: list[dict],
+) -> list[dict]:
+    """The ontology items whose text is in the result, in render order, each once.
+
+    An item counts as rendered when the call writes a full, shortened, compact
+    or `shown earlier` block for it. A block cut by the size cap is only named
+    in `ALSO FOUND`, so it renders nothing. Per kind:
+
+    - a Qlik attribute: its own block is in the text;
+    - a Term: a block of a table that the Term stands for is in the text;
+    - a column attribute: a block of its table is in the text and shows its column.
+
+    *blocks* is every block in text order. *kept* maps a block to the text that
+    the size cap wrote for it (the block, or its short form).
+    """
+    items: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+
+    def add(kind: str, item_id: str) -> None:
+        if (kind, item_id) not in seen:
+            seen.add((kind, item_id))
+            items.append({"item_id": item_id, "kind": kind})
+
+    for block in blocks:
+        written = kept.get(block)
+        if written is None:
+            continue
+        if block in qlik_attributes:
+            add("qlik_attribute", str(qlik_attributes[block].get("id")))
+            continue
+        if block not in shown:
+            continue
+        info = shown[block]
+        columns = info.columns
+        if written != block and info.short_columns is not None:
+            columns = info.short_columns
+        for origin in origins:
+            if info.table_id not in origin["table_ids"]:
+                continue
+            if origin["label"] == LABEL_TERM:
+                add("term", origin["id"])
+            elif str(origin["column"] or "").lower() in columns:
+                add("column_attribute", origin["id"])
+    return items
 
 
 def _qlik_attributes(
@@ -321,6 +428,7 @@ def _result(
     shown_in_full: list[str],
     dropped: dict[str, int],
     pairs: list[list[str]],
+    rendered_items: list[dict] | None = None,
 ) -> SearchResult:
     token = next_token(known, shown_in_full)
     parts = [text, render.token_line(token)] if text else [render.token_line(token)]
@@ -331,6 +439,7 @@ def _result(
         shown_in_full=list(shown_in_full),
         dropped=dropped,
         association_pairs=pairs,
+        rendered_items=list(rendered_items or []),
     )
 
 
@@ -364,7 +473,8 @@ def qlik_search(
     hits = rc._merge_hits(meaning, physical, *by_name)
 
     # Step 4: the graph step.
-    table_ids, matched = rc._resolve_tables(ctx, hits)
+    origins: list[dict] = []
+    table_ids, matched = rc._resolve_tables(ctx, hits, origins)
     for table_id in _attribute_table_ids(database_name, records):
         if table_id not in table_ids:
             table_ids.append(table_id)
@@ -397,6 +507,7 @@ def qlik_search(
     table_blocks: list[str] = []
     full_blocks: list[tuple[str, str]] = []
     short_blocks: dict[str, str] = {}
+    shown_by_block: dict[str, _Shown] = {}
     block_names: dict[str, str] = {}
     earlier_by_table: dict[str, list[str]] = {}
     for table in new_tables:
@@ -408,6 +519,12 @@ def qlik_search(
             for stem, views in views_by_stem
             if stem.lower() in accepted
         }
+        for stem, views in views_by_stem:
+            earlier_text = earlier_of.get(stem)
+            if earlier_text is not None:
+                shown_by_block[earlier_text] = _Shown(
+                    tid, _column_names(_matched_views(views, columns))
+                )
         original = next(
             (s for s, _ in views_by_stem if names.role(s) == "original"), None
         )
@@ -431,12 +548,20 @@ def qlik_search(
                 line = _alias_line(stem, original, views, key_fields, columns)
                 table_blocks.append(line)
                 block_names[line] = stem
+                shown_by_block[line] = _Shown(
+                    tid, _alias_columns(views, key_fields, columns)
+                )
                 continue
             full = _full_block(table, stem, views, columns)
             table_blocks.append(full)
             full_blocks.append((stem, full))
             short_blocks[full] = _short_block(table, stem, views, columns)
             block_names[full] = stem
+            shown_by_block[full] = _Shown(
+                tid,
+                _column_names(_full_views(table, views, columns)[0]),
+                _column_names(_short_views(table, views, columns)),
+            )
     for tid in table_ids:
         if tid in ctx.seen_tables and matched_lower.get(tid):
             table = ctx.seen_tables[tid]
@@ -444,14 +569,20 @@ def qlik_search(
                 block = _earlier_block(table, stem, views, matched_lower[tid])
                 if block is not None:
                     earlier_by_table.setdefault(tid, []).append(block)
+                    shown_by_block[block] = _Shown(
+                        tid,
+                        _column_names(_matched_views(views, matched_lower[tid])),
+                    )
     earlier = [block for tid in table_ids for block in earlier_by_table.get(tid, [])]
 
     # The order of `retrieve`, except that the Qlik attributes come first
     # (decision 12): attributes, new stems, associations, stems shown earlier.
     named: list[str] = []
+    attribute_of: dict[str, dict] = {}
     for record in records:
         block = render.qlik_attribute_block(record)
         named.append(block)
+        attribute_of[block] = record
         block_names[block] = render.qlik_attribute_header(record)
     named += table_blocks
     named += _association_blocks(ctx, new_tables, names, dropped, pairs)
@@ -482,4 +613,5 @@ def qlik_search(
     # Only a stem shown in full counts as shown: one the cap cut or shortened
     # must come back in full when a later search finds it again.
     shown_in_full = [stem for stem, full in full_blocks if kept.get(full) == full]
-    return _result(text, known, shown_in_full, dropped, pairs)
+    rendered = _rendered_items(named, kept, attribute_of, shown_by_block, origins)
+    return _result(text, known, shown_in_full, dropped, pairs, rendered)
