@@ -28,9 +28,16 @@ message starts with the reason code.
   without one.
 - `master_items_options`: only some of `--master-items`, `--app-id` and
   `--qlik-app-id` are set.
-- `master_items_unreadable`: the bridge file cannot be read or has a bad shape.
+- `master_items_unreadable`: the bridge file cannot be read or has a bad shape:
+  a text is not valid UTF-8, an item has no non-empty string `id`, an `id`
+  repeats in one list, or an item already has an `origin`.
 - `master_items_version`: the bridge file version is not the integer 1.
 - `master_items_app_mismatch`: the bridge file belongs to another Qlik app.
+- `export_unencodable`: a text of the export is not valid UTF-8.
+
+The file is written to a temporary file beside the target and then replaces
+it, so a failure keeps the old file and leaves no temporary file. The file
+mode follows the umask, as a plain write does.
 
 Vector `id` form: the vector row's metadata `id` is the node's catalog ID,
 unchanged. `semantic/embed.py::_build_rows` copies `term["id"]` and `a["id"]`
@@ -43,6 +50,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import tempfile
 from pathlib import Path
 
 import psycopg
@@ -269,16 +278,28 @@ def master_items_section(path: Path, qlik_app_id: str) -> tuple[dict, str, str]:
 
     Returns `(section, reload_time, sha256_of_file_bytes)`. Each item gets
     `origin: "qlik_master_item"`. Raises `ExportRefused` with
-    `master_items_unreadable`, `master_items_version` (the version is not 1)
-    or `master_items_app_mismatch` (the file belongs to another Qlik app).
+    `master_items_unreadable` (also for a text that is not valid UTF-8, an
+    item without a non-empty string `id`, a repeated `id` in one list, or an
+    item that already has an `origin`), `master_items_version` (the version is
+    not 1) or `master_items_app_mismatch` (the file belongs to another Qlik app).
     """
     try:
         raw = Path(path).read_bytes()
         document = json.loads(raw.decode("utf-8"))
-    except (OSError, ValueError) as error:
-        raise ExportRefused(f"master_items_unreadable {path}: {error}") from error
+    except (OSError, ValueError, RecursionError) as error:
+        raise ExportRefused(
+            f"master_items_unreadable {path}: {type(error).__name__}"
+            if isinstance(error, RecursionError)
+            else f"master_items_unreadable {path}: {error}"
+        ) from None
     if not isinstance(document, dict):
         raise ExportRefused(f"master_items_unreadable {path}: not a JSON object")
+    try:  # a JSON escape can decode to a lone surrogate, which UTF-8 cannot encode
+        json.dumps(document, ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError:
+        raise ExportRefused(
+            f"master_items_unreadable {path}: a text is not valid UTF-8"
+        ) from None
     version = document.get("version")
     if type(version) is not int or version != MASTER_ITEMS_VERSION:
         raise ExportRefused(
@@ -295,6 +316,13 @@ def master_items_section(path: Path, qlik_app_id: str) -> tuple[dict, str, str]:
         items = document.get(kind)
         if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
             raise ExportRefused(f"master_items_unreadable {path}: bad {kind}")
+        ids = [item.get("id") for item in items]
+        if (
+            not all(isinstance(i, str) and i for i in ids)
+            or len(set(ids)) != len(ids)
+            or any("origin" in item for item in items)
+        ):
+            raise ExportRefused(f"master_items_unreadable {path}: bad {kind} item")
         section[kind] = [{**item, "origin": ORIGIN_MASTER_ITEM} for item in items]
     if not isinstance(reload_time, str):
         raise ExportRefused(f"master_items_unreadable {path}: bad reload_time")
@@ -302,12 +330,42 @@ def master_items_section(path: Path, qlik_app_id: str) -> tuple[dict, str, str]:
 
 
 def content_sha256(payload: dict) -> str:
-    """SHA-256 of the canonical JSON of the payload without `content_sha256`."""
+    """SHA-256 of the canonical JSON of the payload without `content_sha256`.
+
+    Raises `ExportRefused("export_unencodable")` when a text is not valid UTF-8.
+    """
     body = {key: value for key, value in payload.items() if key != "content_sha256"}
     canonical = json.dumps(
         body, sort_keys=True, separators=(",", ":"), ensure_ascii=False
     )
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    try:
+        data = canonical.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ExportRefused("export_unencodable: a text is not valid UTF-8") from None
+    return hashlib.sha256(data).hexdigest()
+
+
+def _write_atomically(out: Path, text: str) -> None:
+    """Write `text` to a temporary file beside `out`, then replace `out` with it.
+
+    A failure at the write, the flush, the mode change or the replace keeps the
+    old `out` and removes the temporary file. The mode follows the umask.
+    """
+    umask = os.umask(0)
+    os.umask(umask)
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", dir=out.parent, prefix=f".{out.name}.", delete=False
+        ) as handle:
+            temporary = Path(handle.name)
+            handle.write(text)
+        os.chmod(temporary, 0o666 & ~umask)
+        os.replace(temporary, out)
+    except BaseException:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+        raise
 
 
 def export_ontology(
@@ -327,7 +385,8 @@ def export_ontology(
     mix. Raises `ExportRefused("sql_attributes")` in Qlik mode when the
     document holds a SQL attribute, and `ExportRefused("missing_vectors
     <counts>")` when a node has no vector. A bridge-file refusal has the code
-    of `master_items_section`. A refusal writes nothing.
+    of `master_items_section`. `ExportRefused("export_unencodable")` comes from
+    `content_sha256`. A refusal writes nothing.
     """
     options = (master_items, app_id, qlik_app_id)
     if any(option is not None for option in options) and any(
@@ -380,7 +439,7 @@ def export_ontology(
         payload["content_sha256"] = content_sha256(payload)
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(payload, sort_keys=True, indent=1), encoding="utf-8")
+    _write_atomically(out, json.dumps(payload, sort_keys=True, indent=1))
     return {
         "terms": len(_terms(document)),
         "column_attributes": len(_attribute_column(document)),
