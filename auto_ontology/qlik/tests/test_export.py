@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -853,4 +854,54 @@ def test_failed_write_leaves_the_old_file_and_no_temp(
     assert out.read_text(encoding="utf-8") == "old"
     assert (
         sorted(p.name for p in tmp_path.iterdir() if p.name.startswith(".o.json")) == []
+    )
+
+
+def test_failed_flush_leaves_no_temp(tmp_path, monkeypatch):
+    out = tmp_path / "o.json"
+    out.write_text("old", encoding="utf-8")
+    real = export.tempfile.NamedTemporaryFile
+
+    class FailingClose:
+        def __init__(self, *args, **kwargs):
+            self._handle = real(*args, **kwargs)
+            self.name = self._handle.name
+
+        def write(self, text):
+            return self._handle.write(text)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self._handle.close()
+            raise OSError("No space left on device")
+
+    monkeypatch.setattr(export.tempfile, "NamedTemporaryFile", FailingClose)
+    with pytest.raises(OSError):
+        export._write_atomically(out, "new")
+    assert out.read_text(encoding="utf-8") == "old"
+    assert [p.name for p in tmp_path.iterdir()] == ["o.json"]
+
+
+def test_export_file_mode_follows_the_umask(qlik_env, fm, tmp_path, monkeypatch):
+    _patch_native(monkeypatch)
+    out = tmp_path / "o.json"
+    export_ontology("wwi", fm, attributes_file(tmp_path, [candidate("qa1")]), out)
+    umask = os.umask(0)
+    os.umask(umask)
+    assert out.stat().st_mode & 0o777 == 0o666 & ~umask
+
+
+def test_deeply_nested_master_items_refused(qlik_env, fm, tmp_path, monkeypatch):
+    path = tmp_path / "master_items.json"
+    path.write_text("[" * 100000 + "]" * 100000, encoding="utf-8")
+    _refused(
+        fm,
+        tmp_path,
+        monkeypatch,
+        "master_items_unreadable",
+        master_items=path,
+        app_id="wwi-app",
+        qlik_app_id="app-1",
     )

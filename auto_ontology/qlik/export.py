@@ -28,9 +28,16 @@ message starts with the reason code.
   without one.
 - `master_items_options`: only some of `--master-items`, `--app-id` and
   `--qlik-app-id` are set.
-- `master_items_unreadable`: the bridge file cannot be read or has a bad shape.
+- `master_items_unreadable`: the bridge file cannot be read or has a bad shape:
+  a text is not valid UTF-8, an item has no non-empty string `id`, an `id`
+  repeats in one list, or an item already has an `origin`.
 - `master_items_version`: the bridge file version is not the integer 1.
 - `master_items_app_mismatch`: the bridge file belongs to another Qlik app.
+- `export_unencodable`: a text of the export is not valid UTF-8.
+
+The file is written to a temporary file beside the target and then replaces
+it, so a failure keeps the old file and leaves no temporary file. The file
+mode follows the umask, as a plain write does.
 
 Vector `id` form: the vector row's metadata `id` is the node's catalog ID,
 unchanged. `semantic/embed.py::_build_rows` copies `term["id"]` and `a["id"]`
@@ -279,8 +286,12 @@ def master_items_section(path: Path, qlik_app_id: str) -> tuple[dict, str, str]:
     try:
         raw = Path(path).read_bytes()
         document = json.loads(raw.decode("utf-8"))
-    except (OSError, ValueError) as error:
-        raise ExportRefused(f"master_items_unreadable {path}: {error}") from error
+    except (OSError, ValueError, RecursionError) as error:
+        raise ExportRefused(
+            f"master_items_unreadable {path}: {type(error).__name__}"
+            if isinstance(error, RecursionError)
+            else f"master_items_unreadable {path}: {error}"
+        ) from None
     if not isinstance(document, dict):
         raise ExportRefused(f"master_items_unreadable {path}: not a JSON object")
     try:  # a JSON escape can decode to a lone surrogate, which UTF-8 cannot encode
@@ -337,22 +348,23 @@ def content_sha256(payload: dict) -> str:
 def _write_atomically(out: Path, text: str) -> None:
     """Write `text` to a temporary file beside `out`, then replace `out` with it.
 
-    A failure leaves the old `out` and removes the temporary file.
+    A failure at the write, the flush, the mode change or the replace keeps the
+    old `out` and removes the temporary file. The mode follows the umask.
     """
-    with tempfile.NamedTemporaryFile(
-        "w", encoding="utf-8", dir=out.parent, prefix=f".{out.name}.", delete=False
-    ) as handle:
-        temporary = Path(handle.name)
-        try:
-            handle.write(text)
-        except BaseException:
-            handle.close()
-            temporary.unlink(missing_ok=True)
-            raise
+    umask = os.umask(0)
+    os.umask(umask)
+    temporary: Path | None = None
     try:
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", dir=out.parent, prefix=f".{out.name}.", delete=False
+        ) as handle:
+            temporary = Path(handle.name)
+            handle.write(text)
+        os.chmod(temporary, 0o666 & ~umask)
         os.replace(temporary, out)
     except BaseException:
-        temporary.unlink(missing_ok=True)
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
         raise
 
 
@@ -373,7 +385,8 @@ def export_ontology(
     mix. Raises `ExportRefused("sql_attributes")` in Qlik mode when the
     document holds a SQL attribute, and `ExportRefused("missing_vectors
     <counts>")` when a node has no vector. A bridge-file refusal has the code
-    of `master_items_section`. A refusal writes nothing.
+    of `master_items_section`. `ExportRefused("export_unencodable")` comes from
+    `content_sha256`. A refusal writes nothing.
     """
     options = (master_items, app_id, qlik_app_id)
     if any(option is not None for option in options) and any(
