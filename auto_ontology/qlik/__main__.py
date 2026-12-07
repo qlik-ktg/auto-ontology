@@ -58,6 +58,9 @@ def _export(args: argparse.Namespace) -> int:
             load_field_map(settings),
             args.qlik_attributes,
             args.out,
+            master_items=args.master_items,
+            app_id=args.app_id,
+            qlik_app_id=args.qlik_app_id,
         )
     except ExportRefused as refused:
         print(f"refused: {refused}", file=sys.stderr)
@@ -143,6 +146,15 @@ def main(argv: list[str] | None = None) -> int:
     export.add_argument("--database-name", required=True)
     export.add_argument("--qlik-attributes", required=True, type=Path)
     export.add_argument("--out", required=True, type=Path)
+    export.add_argument(
+        "--master-items",
+        type=Path,
+        help="bridge master-items file; with --app-id and --qlik-app-id writes version 2",
+    )
+    export.add_argument("--app-id", help="app identity of the export (version 2)")
+    export.add_argument(
+        "--qlik-app-id", help="Qlik app ID the master-items file must belong to"
+    )
     export.set_defaults(handler=_export)
     serve = commands.add_parser(
         "serve",

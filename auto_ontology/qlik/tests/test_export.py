@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -14,7 +15,9 @@ from auto_ontology.qlik import __main__ as qlik_main
 from auto_ontology.qlik import export
 from auto_ontology.qlik.export import (
     ExportRefused,
+    content_sha256,
     export_ontology,
+    master_items_section,
     missing_vectors,
     qlik_overlay,
     vector_counts,
@@ -526,7 +529,7 @@ def test_cli_prints_the_summary(qlik_env, tmp_path, monkeypatch, capsys):
     summary = {"terms": 2, "vectors": {"Term": 2, "ColumnAttribute": 3}}
     seen = {}
 
-    def fake(database_name, fmap, attributes, out):
+    def fake(database_name, fmap, attributes, out, **kw):
         seen.update(database=database_name, sha=fmap.sha256, out=out)
         return summary
 
@@ -545,14 +548,14 @@ def test_cli_fails_when_a_vector_count_is_zero(
     vectors = {"Term": 2, "ColumnAttribute": 3}
     vectors[label] = 0
     summary = {"terms": 2, "vectors": vectors}
-    monkeypatch.setattr(qlik_main, "export_ontology", lambda *a: summary)
+    monkeypatch.setattr(qlik_main, "export_ontology", lambda *a, **kw: summary)
     code, captured = _run_cli(tmp_path, capsys, summary)
     assert code == 1
     assert json.loads(captured.out) == summary
 
 
 def test_cli_reports_a_refusal(qlik_env, tmp_path, monkeypatch, capsys):
-    def refuse(*args):
+    def refuse(*args, **kw):
         raise ExportRefused('missing_vectors {"Term": ["t2"]}')
 
     monkeypatch.setattr(qlik_main, "export_ontology", refuse)
@@ -566,3 +569,219 @@ def test_cli_needs_qlik_mode(tmp_path, capsys):
     code, captured = _run_cli(tmp_path, capsys, {})
     assert code == 2
     assert "AOQ_QLIK_FIELD_MAP" in captured.err
+
+
+# --- export version 1 golden and version 2 -----------------------------------------
+
+GOLDEN_V1 = Path(__file__).parent / "golden" / "export_v1.json"
+
+MASTER_ITEMS = {
+    "version": 1,
+    "qlik_app_id": "app-1",
+    "reload_time": "2026-12-01T10:00:00Z",
+    "read_at": "2026-12-02T08:00:00Z",
+    "measures": [
+        {
+            "id": "m1",
+            "title": "Revenue",
+            "expression": "Sum(x)",
+            "fields": ["x"],
+            "fields_error": None,
+        }
+    ],
+    "dimensions": [{"id": "d1", "title": "City", "fields": ["city"]}],
+}
+
+
+def master_items_file(tmp_path: Path, document: dict | None = None) -> Path:
+    path = tmp_path / "master_items.json"
+    path.write_text(
+        json.dumps(MASTER_ITEMS if document is None else document, indent=1),
+        encoding="utf-8",
+    )
+    return path
+
+
+def _patch_native(monkeypatch):
+    monkeypatch.setattr(export, "_native_document", lambda db: DOC)
+    monkeypatch.setattr(export, "vector_ids", lambda db: ids_of(DOC, qlik_ids=("qa1",)))
+
+
+def _export_v2(fm, tmp_path, items: Path | None = None) -> Path:
+    out = tmp_path / "v2.json"
+    export_ontology(
+        "wwi",
+        fm,
+        attributes_file(tmp_path, [candidate("qa1")]),
+        out,
+        master_items=items or master_items_file(tmp_path),
+        app_id="wwi-app",
+        qlik_app_id="app-1",
+    )
+    return out
+
+
+def test_version_1_unchanged_without_options(qlik_env, fm, tmp_path, monkeypatch):
+    _patch_native(monkeypatch)
+    out = tmp_path / "o.json"
+    export_ontology("wwi", fm, attributes_file(tmp_path, [candidate("qa1")]), out)
+    assert out.read_bytes() == GOLDEN_V1.read_bytes()
+
+
+def test_version_2_keys_and_origins(qlik_env, fm, tmp_path, monkeypatch):
+    _patch_native(monkeypatch)
+    written = json.loads(_export_v2(fm, tmp_path).read_text())
+    assert set(written) == {
+        "version",
+        "database_name",
+        "field_map_sha256",
+        "auto_ontology",
+        "qlik",
+        "vectors",
+        "app_id",
+        "qlik_app_id",
+        "reload_time",
+        "master_items",
+        "master_items_sha256",
+        "content_sha256",
+    }
+    assert written["version"] == 2
+    assert written["app_id"] == "wwi-app"
+    assert written["qlik_app_id"] == "app-1"
+    assert written["reload_time"] == "2026-12-01T10:00:00Z"
+    assert set(written["master_items"]) == {"measures", "dimensions"}
+    items = written["master_items"]
+    assert items["measures"][0]["origin"] == "qlik_master_item"
+    assert items["measures"][0]["fields"] == ["x"]
+    assert items["measures"][0]["fields_error"] is None
+    assert items["dimensions"][0]["origin"] == "qlik_master_item"
+    assert [a["origin"] for a in written["qlik"]["qlik_attributes"]] == ["llm_proposed"]
+
+
+def test_content_sha256_recomputes(qlik_env, fm, tmp_path, monkeypatch):
+    _patch_native(monkeypatch)
+    written = json.loads(_export_v2(fm, tmp_path).read_text())
+    digest = written.pop("content_sha256")
+    canonical = json.dumps(
+        written, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    assert digest == hashlib.sha256(canonical).hexdigest()
+    assert content_sha256(written) == digest
+
+
+def test_master_items_sha256_is_the_file_bytes_hash(
+    qlik_env, fm, tmp_path, monkeypatch
+):
+    _patch_native(monkeypatch)
+    items = master_items_file(tmp_path)
+    written = json.loads(_export_v2(fm, tmp_path, items).read_text())
+    assert (
+        written["master_items_sha256"] == hashlib.sha256(items.read_bytes()).hexdigest()
+    )
+
+
+def test_empty_master_items(qlik_env, fm, tmp_path, monkeypatch):
+    _patch_native(monkeypatch)
+    empty = dict(MASTER_ITEMS, measures=[], dimensions=[])
+    written = json.loads(
+        _export_v2(fm, tmp_path, master_items_file(tmp_path, empty)).read_text()
+    )
+    assert written["master_items"] == {"measures": [], "dimensions": []}
+
+
+def _refused(fm, tmp_path, monkeypatch, code, **options):
+    _patch_native(monkeypatch)
+    out = tmp_path / "refused.json"
+    with pytest.raises(ExportRefused, match=code):
+        export_ontology(
+            "wwi", fm, attributes_file(tmp_path, [candidate("qa1")]), out, **options
+        )
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"master_items": True},
+        {"app_id": "wwi-app"},
+        {"qlik_app_id": "app-1"},
+        {"master_items": True, "app_id": "wwi-app"},
+    ],
+)
+def test_partial_options_refused(qlik_env, fm, tmp_path, monkeypatch, options):
+    if options.get("master_items"):
+        options = dict(options, master_items=master_items_file(tmp_path))
+    _refused(fm, tmp_path, monkeypatch, "master_items_options", **options)
+
+
+def test_app_mismatch_refused(qlik_env, fm, tmp_path, monkeypatch):
+    _refused(
+        fm,
+        tmp_path,
+        monkeypatch,
+        "master_items_app_mismatch",
+        master_items=master_items_file(tmp_path),
+        app_id="wwi-app",
+        qlik_app_id="other-app",
+    )
+
+
+@pytest.mark.parametrize("version", [2, True, 1.0, "1", None])
+def test_bad_version_refused(qlik_env, fm, tmp_path, monkeypatch, version):
+    bad = master_items_file(tmp_path, dict(MASTER_ITEMS, version=version))
+    _refused(
+        fm,
+        tmp_path,
+        monkeypatch,
+        "master_items_version",
+        master_items=bad,
+        app_id="wwi-app",
+        qlik_app_id="app-1",
+    )
+
+
+@pytest.mark.parametrize("content", [None, "not json", "[1]"])
+def test_unreadable_file_refused(qlik_env, fm, tmp_path, monkeypatch, content):
+    path = tmp_path / "master_items.json"
+    if content is not None:
+        path.write_text(content)
+    _refused(
+        fm,
+        tmp_path,
+        monkeypatch,
+        "master_items_unreadable",
+        master_items=path,
+        app_id="wwi-app",
+        qlik_app_id="app-1",
+    )
+
+
+def test_master_items_section_returns_section_time_and_hash(tmp_path):
+    path = master_items_file(tmp_path)
+    section, reload_time, digest = master_items_section(path, "app-1")
+    assert reload_time == "2026-12-01T10:00:00Z"
+    assert digest == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert section["dimensions"][0] == {
+        "id": "d1",
+        "title": "City",
+        "fields": ["city"],
+        "origin": "qlik_master_item",
+    }
+
+
+def test_cli_maps_options_refusal_to_status_1(qlik_env, tmp_path, capsys):
+    code = qlik_main.main(
+        [
+            "export",
+            "--database-name",
+            "wwi",
+            "--qlik-attributes",
+            str(empty_attributes(tmp_path)),
+            "--out",
+            str(tmp_path / "o.json"),
+            "--app-id",
+            "wwi-app",
+        ]
+    )
+    assert code == 1
+    assert "refused: master_items_options" in capsys.readouterr().err

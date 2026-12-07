@@ -3,18 +3,34 @@
 # SPDX-License-Identifier: Apache-2.0
 """Export of one ontology with its Qlik tables, fields and attributes.
 
-The export has three parts:
+The export has four parts:
 
 1. The native model document of one catalog database, assembled as the native
    export does (`server/model_interchange/service.py::_export_document`).
 2. A Qlik overlay: the Qlik tables and fields of each table and column, the
    Qlik field of each semantic FK, and the nodes that have no Qlik field.
 3. The vector counts of the semantic vector store.
+4. Version 2 only: the master items of the Qlik app, the app identity and two
+   hashes. A master item has `origin: "qlik_master_item"`. A Qlik attribute has
+   `origin: "llm_proposed"`. `master_items_sha256` is the hash of the bridge
+   file bytes. `content_sha256` is the hash of the canonical JSON of the
+   payload without that key.
 
-The export refuses to write in two cases. In Qlik mode, the native document
-must hold no SQL attribute: Qlik mode replaces them with Qlik attributes. The
-semantic vector store must hold a vector for every Term, ColumnAttribute and
-accepted Qlik attribute, because retrieval cannot find a node without one.
+Without the master-items options, the export is version 1 and has parts 1 to 3.
+
+The export refuses to write in these cases. A refusal writes nothing. The
+message starts with the reason code.
+
+- `sql_attributes`: in Qlik mode, the native document holds a SQL attribute.
+  Qlik mode replaces SQL attributes with Qlik attributes.
+- `missing_vectors`: the semantic vector store has no vector for a Term,
+  ColumnAttribute or accepted Qlik attribute. Retrieval cannot find a node
+  without one.
+- `master_items_options`: only some of `--master-items`, `--app-id` and
+  `--qlik-app-id` are set.
+- `master_items_unreadable`: the bridge file cannot be read or has a bad shape.
+- `master_items_version`: the bridge file version is not the integer 1.
+- `master_items_app_mismatch`: the bridge file belongs to another Qlik app.
 
 Vector `id` form: the vector row's metadata `id` is the node's catalog ID,
 unchanged. `semantic/embed.py::_build_rows` copies `term["id"]` and `a["id"]`
@@ -25,6 +41,7 @@ document. So `missing_vectors` compares the IDs as they are.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -43,6 +60,10 @@ from auto_ontology.qlik.attributes import LABEL_QLIK_ATTRIBUTE
 from auto_ontology.qlik.fieldmap import FieldMap, SourceColumn
 from auto_ontology.qlik.settings import qlik_settings
 from auto_ontology.vdb import get_semantic_vdb
+
+ORIGIN_MASTER_ITEM = "qlik_master_item"
+ORIGIN_QLIK_ATTRIBUTE = "llm_proposed"
+MASTER_ITEMS_VERSION = 1
 
 LABEL_TERM = "Term"
 LABEL_COLUMN_ATTRIBUTE = "ColumnAttribute"
@@ -243,15 +264,86 @@ def _has_sql_attributes(document: dict) -> bool:
     return any(document["semantic_layer"]["sql_attributes"].values())
 
 
+def master_items_section(path: Path, qlik_app_id: str) -> tuple[dict, str, str]:
+    """Read the bridge master-items file.
+
+    Returns `(section, reload_time, sha256_of_file_bytes)`. Each item gets
+    `origin: "qlik_master_item"`. Raises `ExportRefused` with
+    `master_items_unreadable`, `master_items_version` (the version is not 1)
+    or `master_items_app_mismatch` (the file belongs to another Qlik app).
+    """
+    try:
+        raw = Path(path).read_bytes()
+        document = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError) as error:
+        raise ExportRefused(f"master_items_unreadable {path}: {error}") from error
+    if not isinstance(document, dict):
+        raise ExportRefused(f"master_items_unreadable {path}: not a JSON object")
+    version = document.get("version")
+    if type(version) is not int or version != MASTER_ITEMS_VERSION:
+        raise ExportRefused(
+            f"master_items_version {version!r}, expected {MASTER_ITEMS_VERSION}"
+        )
+    if document.get("qlik_app_id") != qlik_app_id:
+        raise ExportRefused(
+            f"master_items_app_mismatch file {document.get('qlik_app_id')!r}, "
+            f"expected {qlik_app_id!r}"
+        )
+    reload_time = document.get("reload_time")
+    section: dict[str, list[dict]] = {}
+    for kind in ("measures", "dimensions"):
+        items = document.get(kind)
+        if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
+            raise ExportRefused(f"master_items_unreadable {path}: bad {kind}")
+        section[kind] = [{**item, "origin": ORIGIN_MASTER_ITEM} for item in items]
+    if not isinstance(reload_time, str):
+        raise ExportRefused(f"master_items_unreadable {path}: bad reload_time")
+    return section, reload_time, hashlib.sha256(raw).hexdigest()
+
+
+def content_sha256(payload: dict) -> str:
+    """SHA-256 of the canonical JSON of the payload without `content_sha256`."""
+    body = {key: value for key, value in payload.items() if key != "content_sha256"}
+    canonical = json.dumps(
+        body, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def export_ontology(
-    database_name: str, fmap: FieldMap, qlik_attributes_file: Path, out: Path
+    database_name: str,
+    fmap: FieldMap,
+    qlik_attributes_file: Path,
+    out: Path,
+    *,
+    master_items: Path | None = None,
+    app_id: str | None = None,
+    qlik_app_id: str | None = None,
 ) -> dict:
     """Write the export file of one database, and return its summary.
 
-    Raises `ExportRefused("sql_attributes")` in Qlik mode when the document holds
-    a SQL attribute, and `ExportRefused("missing_vectors <counts>")` when a node
-    has no vector. A refusal writes nothing.
+    `master_items`, `app_id` and `qlik_app_id` are all `None` (version 1) or
+    all set (version 2). Raises `ExportRefused("master_items_options")` for a
+    mix. Raises `ExportRefused("sql_attributes")` in Qlik mode when the
+    document holds a SQL attribute, and `ExportRefused("missing_vectors
+    <counts>")` when a node has no vector. A bridge-file refusal has the code
+    of `master_items_section`. A refusal writes nothing.
     """
+    options = (master_items, app_id, qlik_app_id)
+    if any(option is not None for option in options) and any(
+        option is None for option in options
+    ):
+        raise ExportRefused(
+            "master_items_options: give --master-items, --app-id and "
+            "--qlik-app-id together, or none of them"
+        )
+    version_2 = master_items is not None
+    section = reload_time = items_sha256 = None
+    if version_2:
+        section, reload_time, items_sha256 = master_items_section(
+            master_items, qlik_app_id
+        )
+
     document = _native_document(database_name)
     if qlik_settings() is not None and _has_sql_attributes(document):
         raise ExportRefused("sql_attributes")
@@ -265,16 +357,27 @@ def export_ontology(
         counts = {label: len(found) for label, found in missing.items()}
         raise ExportRefused(f"missing_vectors {json.dumps(counts, sort_keys=True)}")
 
+    if version_2:
+        accepted = [{**item, "origin": ORIGIN_QLIK_ATTRIBUTE} for item in accepted]
     overlay = qlik_overlay(document, fmap, accepted)
     vectors = vector_counts(ids)
     payload = {
-        "version": 1,
+        "version": 2 if version_2 else 1,
         "database_name": database_name,
         "field_map_sha256": fmap.sha256,
         "auto_ontology": document,
         "qlik": overlay,
         "vectors": vectors,
     }
+    if version_2:
+        payload.update(
+            app_id=app_id,
+            qlik_app_id=qlik_app_id,
+            reload_time=reload_time,
+            master_items=section,
+            master_items_sha256=items_sha256,
+        )
+        payload["content_sha256"] = content_sha256(payload)
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(payload, sort_keys=True, indent=1), encoding="utf-8")
