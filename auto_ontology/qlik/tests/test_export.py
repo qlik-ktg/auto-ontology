@@ -785,3 +785,72 @@ def test_cli_maps_options_refusal_to_status_1(qlik_env, tmp_path, capsys):
     )
     assert code == 1
     assert "refused: master_items_options" in capsys.readouterr().err
+
+
+def _bad_items_refused(fm, tmp_path, monkeypatch, document):
+    _refused(
+        fm,
+        tmp_path,
+        monkeypatch,
+        "master_items_unreadable",
+        master_items=master_items_file(tmp_path, document),
+        app_id="wwi-app",
+        qlik_app_id="app-1",
+    )
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        {"title": "no id"},
+        {"id": "", "title": "empty id"},
+        {"id": 7, "title": "int id"},
+        {"id": "m1", "title": "has origin", "origin": "llm_proposed"},
+    ],
+)
+def test_bad_master_item_refused(qlik_env, fm, tmp_path, monkeypatch, item):
+    _bad_items_refused(fm, tmp_path, monkeypatch, dict(MASTER_ITEMS, measures=[item]))
+
+
+def test_duplicate_master_item_id_refused(qlik_env, fm, tmp_path, monkeypatch):
+    twice = [{"id": "d1", "title": "City"}, {"id": "d1", "title": "Town"}]
+    _bad_items_refused(fm, tmp_path, monkeypatch, dict(MASTER_ITEMS, dimensions=twice))
+
+
+def test_lone_surrogate_refused_without_traceback(qlik_env, fm, tmp_path, monkeypatch):
+    path = master_items_file(tmp_path)
+    text = path.read_text(encoding="utf-8").replace('"Revenue"', '"Rev\\ud800"')
+    path.write_text(text, encoding="utf-8")
+    _refused(
+        fm,
+        tmp_path,
+        monkeypatch,
+        "master_items_unreadable",
+        master_items=path,
+        app_id="wwi-app",
+        qlik_app_id="app-1",
+    )
+
+
+def test_content_sha256_refuses_an_unencodable_text():
+    with pytest.raises(ExportRefused, match="export_unencodable"):
+        export.content_sha256({"title": "Rev\ud800"})
+
+
+def test_failed_write_leaves_the_old_file_and_no_temp(
+    qlik_env, fm, tmp_path, monkeypatch
+):
+    _patch_native(monkeypatch)
+    out = tmp_path / "o.json"
+    out.write_text("old", encoding="utf-8")
+
+    def boom(*_args, **_kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(export.os, "replace", boom)
+    with pytest.raises(OSError):
+        export_ontology("wwi", fm, attributes_file(tmp_path, [candidate("qa1")]), out)
+    assert out.read_text(encoding="utf-8") == "old"
+    assert (
+        sorted(p.name for p in tmp_path.iterdir() if p.name.startswith(".o.json")) == []
+    )
