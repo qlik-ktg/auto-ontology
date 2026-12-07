@@ -18,10 +18,19 @@ The export has four parts:
 
 Without the master-items options, the export is version 1 and has parts 1 to 3.
 
-The export refuses to write in two cases. In Qlik mode, the native document
-must hold no SQL attribute: Qlik mode replaces them with Qlik attributes. The
-semantic vector store must hold a vector for every Term, ColumnAttribute and
-accepted Qlik attribute, because retrieval cannot find a node without one.
+The export refuses to write in these cases. A refusal writes nothing. The
+message starts with the reason code.
+
+- `sql_attributes`: in Qlik mode, the native document holds a SQL attribute.
+  Qlik mode replaces SQL attributes with Qlik attributes.
+- `missing_vectors`: the semantic vector store has no vector for a Term,
+  ColumnAttribute or accepted Qlik attribute. Retrieval cannot find a node
+  without one.
+- `master_items_options`: only some of `--master-items`, `--app-id` and
+  `--qlik-app-id` are set.
+- `master_items_unreadable`: the bridge file cannot be read or has a bad shape.
+- `master_items_version`: the bridge file version is not the integer 1.
+- `master_items_app_mismatch`: the bridge file belongs to another Qlik app.
 
 Vector `id` form: the vector row's metadata `id` is the node's catalog ID,
 unchanged. `semantic/embed.py::_build_rows` copies `term["id"]` and `a["id"]`
@@ -271,7 +280,7 @@ def master_items_section(path: Path, qlik_app_id: str) -> tuple[dict, str, str]:
     if not isinstance(document, dict):
         raise ExportRefused(f"master_items_unreadable {path}: not a JSON object")
     version = document.get("version")
-    if version != MASTER_ITEMS_VERSION:
+    if type(version) is not int or version != MASTER_ITEMS_VERSION:
         raise ExportRefused(
             f"master_items_version {version!r}, expected {MASTER_ITEMS_VERSION}"
         )

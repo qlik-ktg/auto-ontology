@@ -726,8 +726,9 @@ def test_app_mismatch_refused(qlik_env, fm, tmp_path, monkeypatch):
     )
 
 
-def test_bad_version_refused(qlik_env, fm, tmp_path, monkeypatch):
-    bad = master_items_file(tmp_path, dict(MASTER_ITEMS, version=2))
+@pytest.mark.parametrize("version", [2, True, 1.0, "1", None])
+def test_bad_version_refused(qlik_env, fm, tmp_path, monkeypatch, version):
+    bad = master_items_file(tmp_path, dict(MASTER_ITEMS, version=version))
     _refused(
         fm,
         tmp_path,
