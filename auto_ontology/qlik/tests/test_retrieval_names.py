@@ -259,3 +259,33 @@ def build_for(tmp_path: Path, database_name: str) -> QlikNames:
         "schema_prefixed",
         database_name=database_name,
     )
+
+
+def test_names_load_a_version_2_export(tmp_path):
+    fm_path = write_fm(tmp_path, tables=TABLES)
+    onto = tmp_path / "ontology.json"
+    onto.write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "database_name": "wwi",
+                "field_map_sha256": hashlib.sha256(fm_path.read_bytes()).hexdigest(),
+                "vectors": {"QlikAttribute": 1, "Term": 2},
+                "app_id": "wwi-app",
+                "qlik_app_id": "app-1",
+                "reload_time": "2026-12-01T10:00:00Z",
+                "master_items": {"measures": [], "dimensions": []},
+                "master_items_sha256": "0" * 64,
+                "content_sha256": "1" * 64,
+            }
+        )
+    )
+    acc = tmp_path / "accepted.json"
+    acc.write_text(
+        json.dumps(
+            {"accepted": [dict(ATTRIBUTE, origin="llm_proposed")], "rejected": []}
+        )
+    )
+    names = QlikNames.load(onto, fm_path, acc, "schema_prefixed", database_name="wwi")
+    assert names.vectors == {"QlikAttribute": 1, "Term": 2}
+    assert names.attribute("attr:1")["expression"] == EXPRESSION

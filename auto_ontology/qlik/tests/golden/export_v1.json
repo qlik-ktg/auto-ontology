@@ -1,0 +1,251 @@
+{
+ "auto_ontology": {
+  "data_layer": {
+   "databases": [
+    {
+     "dialect": "",
+     "id": "db1",
+     "schemas": [
+      {
+       "database_name": "wwi",
+       "id": "sch:application",
+       "name": "application",
+       "tables": [
+        {
+         "columns": [
+          {
+           "description": "",
+           "id": "col:cities.cityid",
+           "is_nullable": true,
+           "is_unique": false,
+           "name": "cityid",
+           "sample_values": [],
+           "type": ""
+          },
+          {
+           "description": "",
+           "id": "col:cities.cityname",
+           "is_nullable": true,
+           "is_unique": false,
+           "name": "cityname",
+           "sample_values": [],
+           "type": ""
+          }
+         ],
+         "description": "",
+         "id": "tbl:cities",
+         "name": "cities",
+         "pk": [],
+         "type": ""
+        }
+       ]
+      },
+      {
+       "database_name": "wwi",
+       "id": "sch:sales",
+       "name": "sales",
+       "tables": [
+        {
+         "columns": [
+          {
+           "description": "",
+           "id": "col:customers.customerid",
+           "is_nullable": true,
+           "is_unique": false,
+           "name": "customerid",
+           "sample_values": [],
+           "type": ""
+          },
+          {
+           "description": "",
+           "id": "col:customers.customername",
+           "is_nullable": true,
+           "is_unique": false,
+           "name": "customername",
+           "sample_values": [],
+           "type": ""
+          },
+          {
+           "description": "",
+           "id": "col:customers.deliverycityid",
+           "is_nullable": true,
+           "is_unique": false,
+           "name": "deliverycityid",
+           "sample_values": [],
+           "type": ""
+          },
+          {
+           "description": "",
+           "id": "col:customers.postalcityid",
+           "is_nullable": true,
+           "is_unique": false,
+           "name": "postalcityid",
+           "sample_values": [],
+           "type": ""
+          },
+          {
+           "description": "",
+           "id": "col:customers.creditlimit",
+           "is_nullable": true,
+           "is_unique": false,
+           "name": "creditlimit",
+           "sample_values": [],
+           "type": ""
+          }
+         ],
+         "description": "",
+         "id": "tbl:customers",
+         "name": "customers",
+         "pk": [],
+         "type": ""
+        }
+       ]
+      }
+     ]
+    }
+   ],
+   "foreign_keys": [],
+   "joins": []
+  },
+  "semantic_layer": {
+   "custom_analyses": [],
+   "semantic_fks": [
+    {
+     "column_attribute_id": "attr:cities.cityid",
+     "column_id": "col:customers.postalcityid",
+     "use_in_join_paths": true
+    }
+   ],
+   "sql_attributes": {
+    "bridge_table": [],
+    "manual": [],
+    "sql": [],
+    "table": []
+   },
+   "terms": [
+    {
+     "columns_attributes": [
+      {
+       "column_id": "col:cities.cityid",
+       "description": "",
+       "id": "attr:cities.cityid",
+       "name": "attr:cities.cityid"
+      }
+     ],
+     "description": "",
+     "generation_note": null,
+     "generation_status": "generated",
+     "id": "term:city",
+     "name": "term:city",
+     "represents": []
+    },
+    {
+     "columns_attributes": [
+      {
+       "column_id": "col:customers.customername",
+       "description": "",
+       "id": "attr:customers.customername",
+       "name": "attr:customers.customername"
+      },
+      {
+       "column_id": "col:customers.postalcityid",
+       "description": "",
+       "id": "attr:customers.postalcityid",
+       "name": "attr:customers.postalcityid"
+      }
+     ],
+     "description": "",
+     "generation_note": null,
+     "generation_status": "generated",
+     "id": "term:customer",
+     "name": "term:customer",
+     "represents": []
+    }
+   ]
+  },
+  "zones": []
+ },
+ "database_name": "wwi",
+ "field_map_sha256": "ce86267834ba742a6311287c24f9ef664cf9295246ab2c514d1279b3b5ce5f32",
+ "qlik": {
+  "associations": [
+   {
+    "column_attribute_id": "attr:cities.cityid",
+    "column_id": "col:customers.postalcityid",
+    "field": "deliverycityid__2"
+   }
+  ],
+  "columns": {
+   "col:cities.cityid": [
+    {
+     "field": "deliverycityid__2",
+     "role": "original",
+     "stem": "application__cities"
+    }
+   ],
+   "col:cities.cityname": [
+    {
+     "field": "application__cities_cityname",
+     "role": "original",
+     "stem": "application__cities"
+    }
+   ],
+   "col:customers.customername": [
+    {
+     "field": "sales__customers_customername",
+     "role": "original",
+     "stem": "sales__customers"
+    },
+    {
+     "field": "sales__customers__via_postalcityid_customername",
+     "role": "alias",
+     "stem": "sales__customers__via_postalcityid"
+    }
+   ],
+   "col:customers.deliverycityid": [
+    {
+     "field": "deliverycityid__2",
+     "role": "original",
+     "stem": "sales__customers"
+    }
+   ],
+   "col:customers.postalcityid": [
+    {
+     "field": "deliverycityid__2",
+     "role": "alias",
+     "stem": "sales__customers__via_postalcityid"
+    }
+   ]
+  },
+  "qlik_attributes": [
+   {
+    "expression": "Sum([sales__orderlines_quantity])",
+    "id": "qa1",
+    "name": "Total quantity"
+   }
+  ],
+  "tables": {
+   "tbl:cities": [
+    "application__cities"
+   ],
+   "tbl:customers": [
+    "sales__customers",
+    "sales__customers__via_postalcityid"
+   ]
+  },
+  "unmapped": {
+   "columns": [
+    "col:customers.creditlimit",
+    "col:customers.customerid"
+   ],
+   "tables": [],
+   "terms": []
+  }
+ },
+ "vectors": {
+  "ColumnAttribute": 3,
+  "QlikAttribute": 1,
+  "Term": 2
+ },
+ "version": 1
+}
